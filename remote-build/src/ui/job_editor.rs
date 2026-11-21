@@ -1,7 +1,7 @@
 //! 中间步骤编辑器（设计文档 §9.1 Job Editor）。
 
 use crate::app::MainState;
-use crate::models::{FailureAction, Job, Step, StepType, Tool};
+use crate::models::{FailureAction, Job, JobSchedule, Step, StepType, Tool};
 use crate::ui::status::{self, StepVisualState};
 use eframe::egui;
 use egui::Color32;
@@ -388,15 +388,22 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
                     ui.separator();
                 }
                 None => {
-                    if ui
-                        .small_button("＋确认门")
-                        .on_hover_text(
-                            "运行前要求输入确认词（如 prod）才放行，防手滑上生产",
-                        )
-                        .clicked()
-                    {
-                        job.confirm = Some("prod".to_string());
-                    }
+                    // confirm 与 schedule 互斥：已配定时的流程不允许再加确认门
+                    // （定时触发无人值守，保留确认门 = 防手滑形同虚设）
+                    let schedule_on = job.schedule.is_some();
+                    ui.add_enabled_ui(!schedule_on, |ui| {
+                        if ui
+                            .small_button("＋确认门")
+                            .on_hover_text(if schedule_on {
+                                "已配置定时（⏰ schedule）：定时触发无人值守，与确认门互斥——\n先🗑删除定时再添加确认门"
+                            } else {
+                                "运行前要求输入确认词（如 prod）才放行，防手滑上生产"
+                            })
+                            .clicked()
+                        {
+                            job.confirm = Some("prod".to_string());
+                        }
+                    });
                     ui.separator();
                 }
             }
@@ -439,6 +446,49 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
                 }
             }
             ui.separator();
+            // 定时触发（schedule）：GUI 运行期间按 cron 到点自动启动本流程；
+            // 与确认门互斥（无人值守不允许绕过防手滑门）
+            match &mut job.schedule {
+                Some(s) => {
+                    ui.label("定时:").on_hover_text(
+                        "GUI 运行期间按 cron 到点自动启动本流程（可最小化）；\n\
+                         错过超 5 分钟的触发不补跑；有流程在跑时跳过本次",
+                    );
+                    if ui
+                        .checkbox(&mut s.enabled, "")
+                        .on_hover_text("勾选 = 启用定时；取消 = 暂停（配置保留）")
+                        .changed()
+                    {
+                        main.schedule_dirty = true;
+                    }
+                    if ui.small_button("🗑").clicked() {
+                        job.schedule = None;
+                        main.schedule_dirty = true;
+                    }
+                }
+                None => {
+                    // confirm 与 schedule 互斥：带确认门的流程不允许定时
+                    let confirm_on = job.confirm.is_some();
+                    ui.add_enabled_ui(!confirm_on, |ui| {
+                        if ui
+                            .small_button("⏰ 定时")
+                            .on_hover_text(if confirm_on {
+                                "已配置确认门（confirm）：定时触发无人值守，与确认门互斥——\n先🗑删除确认门再添加定时"
+                            } else {
+                                "添加定时触发（schedule.cron）：如 0 3 * * * 每天凌晨 3 点；\n也支持 @daily / @weekly / @hourly / @monthly"
+                            })
+                            .clicked()
+                        {
+                            job.schedule = Some(JobSchedule {
+                                cron: "0 9 * * 1".to_string(),
+                                enabled: true,
+                            });
+                            main.schedule_dirty = true;
+                        }
+                    });
+                }
+            }
+            ui.separator();
             // 与 ⚙ 设置窗口的「🔧 工具管理」页同名：这里是一键直达本项目的工具覆盖页
             if ui
                 .button("🔧 工具管理")
@@ -473,6 +523,40 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
             }
         });
     });
+
+    // ── 定时 cron 编辑行（schedule 配置展开后才出现）：实时校验 + 下次触发预览 ──
+    if job.schedule.is_some() {
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(s) = &mut job.schedule {
+                    ui.label("cron:").on_hover_text(
+                        "5 段「分 时 日 月 周」，如 0 3 * * * = 每天凌晨 3 点；\n\
+                         也支持 @daily / @weekly / @hourly / @monthly。\n\
+                         星期口径 1=周日 … 7=周六（cron crate，与 vixie cron 的 0=周日 不同）",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.cron)
+                            .desired_width(120.0)
+                            .hint_text("0 3 * * *"),
+                    );
+                    match crate::scheduler::parse_schedule(&s.cron) {
+                        Ok(spec) => match spec.next_after(chrono::Local::now()) {
+                            Some(t) => ui.weak(format!(
+                                "下次: {}（{}）",
+                                t.format("%m-%d %H:%M"),
+                                crate::scheduler::humanize(&s.cron)
+                            )),
+                            None => ui.weak("（该表达式未来不再触发）"),
+                        },
+                        Err(e) => ui.colored_label(
+                            Color32::from_rgb(230, 120, 90),
+                            format!("⚠ {e}"),
+                        ),
+                    };
+                }
+            });
+        });
+    }
 
     ui.add_space(8.0);
     ui.separator();
@@ -1111,6 +1195,7 @@ fn create_job(main: &mut MainState) {
         steps,
         working_dir: None,
         group: main.new_job.preset_group.clone(),
+        schedule: None,
     };
     if let Err(e) = crate::storage::files::save_yaml(&path, &job) {
         main.new_job.message = Some((false, format!("写入失败: {e}")));

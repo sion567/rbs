@@ -243,6 +243,15 @@ pub struct MainState {
     pub watch_scan: Option<std_mpsc::Receiver<Option<std::time::SystemTime>>>,
     /// 下一次 launch_run 的触发来源是否为监听自动重跑（历史入库 trigger=watch）
     pub run_trigger_watch: bool,
+    /// 下一次 launch_run 的触发来源是否为定时调度（历史入库 trigger=schedule）
+    pub run_trigger_schedule: bool,
+    /// 定时调度缓存：所有已配 schedule 的流程（recompute_schedule_next 维护，
+    /// 每帧 tick_schedule 消费；设置页「⏰ 定时」直接展示）
+    pub schedule_cache: Vec<crate::scheduler::ScheduleEntry>,
+    /// 定时缓存脏标记：编辑器改动 schedule / 保存后置位，tick 前重算
+    pub schedule_dirty: bool,
+    /// 定时页「上次定时运行」缓存（懒加载；⟳ 刷新 / reload 清空）
+    pub schedule_last_runs: Option<Vec<crate::storage::HistoryRow>>,
     /// 运行历史列表缓存（设置页懒加载，None = 需要重读；sqlite 关闭时恒为空）
     pub history_rows: Option<Vec<crate::storage::HistoryRow>>,
     /// 本次运行各步骤耗时（ms）：StepEnd 事件收集，步骤卡片渲染耗时条
@@ -441,6 +450,10 @@ impl MainState {
             watch: None,
             watch_scan: None,
             run_trigger_watch: false,
+            run_trigger_schedule: false,
+            schedule_cache: Vec::new(),
+            schedule_dirty: false,
+            schedule_last_runs: None,
             history_rows: None,
             run_step_durations: Vec::new(),
             run_step_retries: Vec::new(),
@@ -605,6 +618,9 @@ impl MainState {
                 self.projects.len()
             ));
         }
+        // 定时缓存随 reload 刷新（项目列表可能变化；schedule_dirty 同步清除）
+        self.schedule_dirty = true;
+        self.schedule_last_runs = None;
     }
 
     /// 按项目名选中（新建项目后自动定位）
@@ -632,6 +648,7 @@ impl MainState {
         self.drain_events();
         self.drain_pull();
         self.poll_watch();
+        self.tick_schedule();
         self.refresh_dirty();
 
         // ── 工具栏 ──────────────────────────────────────────────────
@@ -1026,6 +1043,123 @@ impl MainState {
         } else {
             self.launch_run(0, None);
         }
+    }
+
+    // ── 定时触发（schedule 字段，GUI 内嵌调度器；纯逻辑在 scheduler 模块）──────
+
+    /// 重算定时缓存：扫描所有流程的 schedule 字段，逐条解析并计算下次触发时刻。
+    /// reload 后（置 dirty）/ 保存成功 / 定时触发后调用。
+    fn recompute_schedule_next(&mut self) {
+        self.schedule_dirty = false;
+        let mut cache = Vec::new();
+        for entry in &self.projects {
+            for je in &entry.jobs {
+                let Some(s) = je.job.schedule.as_ref() else { continue };
+                // confirm 与 schedule 互斥：编辑器拦截，这里兜手改 YAML 的情况
+                let confirm_conflict = je
+                    .job
+                    .confirm
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .is_some();
+                cache.push(crate::scheduler::ScheduleEntry {
+                    project: entry.project.name.clone(),
+                    job: je.job.name.clone(),
+                    cron: s.cron.clone(),
+                    enabled: s.enabled,
+                    confirm_conflict,
+                    spec: crate::scheduler::parse_schedule(&s.cron).ok(),
+                    next: None,
+                });
+            }
+        }
+        let now = chrono::Local::now();
+        for e in &mut cache {
+            if e.enabled {
+                e.next = e.spec.as_ref().and_then(|s| s.next_after(now));
+            }
+        }
+        self.schedule_cache = cache;
+    }
+
+    /// 每帧定时检查（空闲帧心跳 2s → cron 分钟级精度足够）：
+    /// 宽限窗内到期 → fire_scheduled；超宽限（休眠/关机错过）→ 不补跑，重算下次。
+    fn tick_schedule(&mut self) {
+        if self.schedule_dirty {
+            self.recompute_schedule_next();
+        }
+        let now = chrono::Local::now();
+        let due: Vec<(String, String)> = self
+            .schedule_cache
+            .iter()
+            .filter(|e| e.enabled && e.is_due(now))
+            .map(|e| (e.project.clone(), e.job.clone()))
+            .collect();
+        // 陈旧条目（计划时刻已过但超宽限窗）：跳过本次，本轮末尾重算下次
+        let stale = self.schedule_cache.iter().any(|e| {
+            e.enabled
+                && e.next
+                    .map_or(false, |t| now.timestamp() - t.timestamp() > crate::scheduler::MISSED_GRACE_SECS)
+        });
+        if due.is_empty() && !stale {
+            return;
+        }
+        for (project, job) in &due {
+            self.fire_scheduled(project, job);
+        }
+        // 触发/跳过后统一重算：下次时刻从 now 起算，本周期不再重复触发
+        self.recompute_schedule_next();
+    }
+
+    /// 定时触发的启动：仿 auto_rerun——按名定位 → 置选中（保持 UI 一致）→
+    /// 兜底校验 → 直通 launch_run（绕过确认门；confirm 与 schedule 互斥，
+    /// 编辑器已拦，这里只防手改 YAML）。运行占用时跳过不排队（GUI 单运行槽）。
+    fn fire_scheduled(&mut self, project: &str, job: &str) {
+        let Some(pi) = self
+            .projects
+            .iter()
+            .position(|p| p.project.name == project)
+        else {
+            return;
+        };
+        let Some(ji) = self.projects[pi]
+            .jobs
+            .iter()
+            .position(|j| j.job.name == job)
+        else {
+            return;
+        };
+        let label = format!("{project}/{job}");
+        // 兜底：带确认门的流程不允许定时——无人值守宁可漏跑不可误跑
+        let has_confirm = self.projects[pi].jobs[ji]
+            .job
+            .confirm
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .is_some();
+        if has_confirm {
+            let msg = format!(
+                "⏰ 定时触发「{label}」跳过：流程配置了确认门（confirm 与 schedule 互斥）"
+            );
+            self.console.push_line(msg.clone(), crate::ui::console::Role::Fail);
+            self.status_msg = Some(msg);
+            return;
+        }
+        if self.run_active() {
+            let msg = format!("⏰ 定时触发「{label}」跳过：当前有流程运行中");
+            self.console.push_line(msg.clone(), crate::ui::console::Role::Info);
+            self.status_msg = Some(msg);
+            return;
+        }
+        self.selected_project = Some(pi);
+        self.selected_job = Some(ji);
+        // 定时触发的历史入库 trigger=schedule（实际启动时消费）
+        self.run_trigger_schedule = true;
+        self.console
+            .push_line(format!("⏰ 定时触发「{label}」"), crate::ui::console::Role::Info);
+        self.launch_run(0, None);
     }
 
     /// 项目树「⟳ 更新代码」：对项目代码目录（local_path）后台执行 git pull --ff-only，
@@ -1791,7 +1925,9 @@ impl MainState {
         let run_id_for_end = run_id.clone();
         #[cfg(feature = "sqlite")]
         let save_history = self.global.save_history;
-        let trigger: &'static str = if self.run_trigger_watch {
+        let trigger: &'static str = if self.run_trigger_schedule {
+            "schedule"
+        } else if self.run_trigger_watch {
             "watch"
         } else {
             "manual"
@@ -1800,6 +1936,7 @@ impl MainState {
         let _ = trigger;
         // 监听标记复位与 feature 无关，必须无条件执行
         self.run_trigger_watch = false;
+        self.run_trigger_schedule = false;
         let input = crate::engine::RunInput {
             project: project.clone(),
             job,
@@ -2356,6 +2493,8 @@ impl MainState {
                     fp,
                 ));
                 self.job_dirty = false;
+                // schedule 字段可能被改动 → 下帧 tick 前重算定时缓存
+                self.schedule_dirty = true;
                 "已保存 ✅".to_string()
             }
             (Err(e), _) | (_, Err(e)) => format!("保存失败: {e}"),

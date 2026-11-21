@@ -147,6 +147,20 @@ pub struct Job {
     /// 纯项目树展示用，不影响执行。
     #[serde(default)]
     pub group: Option<String>,
+    /// 定时触发（GUI 内嵌调度器）：app 运行期间按 cron 到点自动启动本流程。
+    /// 与 confirm 互斥——带确认门的流程禁止定时（无人值守不该绕过防手滑门）。
+    #[serde(default)]
+    pub schedule: Option<JobSchedule>,
+}
+
+/// 定时触发配置（GUI 内嵌调度器，cron 语义见 scheduler 模块）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct JobSchedule {
+    /// cron 表达式：5 段（分 时 日 月 周）或 @daily / @weekly / @hourly / @monthly 别名
+    pub cron: String,
+    /// 暂停开关：false = 保留配置但不触发（定时列表里显示「已暂停」）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// job 前置检查条目：check 在发版本机本地执行（经变量替换），退出码 0 = 通过
@@ -1184,6 +1198,38 @@ steps:
         assert!(old.steps[0].notify.is_empty());
         assert!(old.steps[0].wait.is_none());
         assert!(old.handlers.is_empty());
+        assert!(old.schedule.is_none(), "无 schedule 字段的旧 YAML 应默认 None");
+    }
+
+    #[test]
+    fn schedule_field_roundtrip() {
+        // schedule（定时触发）：配置往返保真 + enabled 缺省 true + 旧 YAML 兼容
+        let yaml = r#"
+name: nightly-check
+project: p
+steps:
+  - command: echo hi
+schedule:
+  cron: "0 3 * * *"
+"#;
+        let j: Job = yaml_serde::from_str(yaml).unwrap();
+        let s = j.schedule.as_ref().expect("schedule 应解析出来");
+        assert_eq!(s.cron, "0 3 * * *");
+        assert!(s.enabled, "enabled 缺省 = true");
+
+        // 显式暂停 + @别名 往返
+        let paused: Job = yaml_serde::from_str(
+            "name: n\nproject: p\nsteps: []\nschedule:\n  cron: '@weekly'\n  enabled: false\n",
+        )
+        .unwrap();
+        let ps = paused.schedule.as_ref().unwrap();
+        assert_eq!(ps.cron, "@weekly");
+        assert!(!ps.enabled);
+
+        // 往返序列化：字段名/结构稳定（YAML 保存后再读一致）
+        let back: Job =
+            yaml_serde::from_str(&yaml_serde::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back.schedule, j.schedule);
     }
 
     #[test]

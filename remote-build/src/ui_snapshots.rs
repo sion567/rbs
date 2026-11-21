@@ -263,8 +263,12 @@ fn test_main_state() -> MainState {
         watch: None,
         watch_scan: None,
         run_trigger_watch: false,
+        run_trigger_schedule: false,
+        schedule_cache: Vec::new(),
+        schedule_dirty: false,
         // 预填空历史：设置页「运行历史」tab 见 Some 就直接渲染，不会去开真实 sqlite
         history_rows: Some(vec![]),
+        schedule_last_runs: Some(vec![]),
         run_step_durations: Vec::new(),
         run_step_retries: Vec::new(),
         last_group_failure: None,

@@ -295,6 +295,7 @@ pub fn create_project_entry_in(
         steps,
         working_dir: None,
         group: None,
+        schedule: None,
     };
     crate::storage::files::save_yaml(&job_file_path(&dir, "build"), &job)?;
     Ok(dir)
@@ -379,7 +380,7 @@ fn demo_step(name: &str, command: &str) -> Step {
     }
 }
 
-/// 生成示范工程 example：五本合集（Git / 构建 / Linux 远端 / 发布 / 数据库），
+/// 生成示范工程 example：七本合集（Git / 构建 / Linux 远端 / 发布 / 数据库 / 发版验证 / 定时任务），
 /// 覆盖几乎全部步骤特性——目的不是执行，是当活文档：每本都能直接点
 /// 「👁 预览」看变量解析 / 条件 / 守卫 / 上传清单的全貌。
 /// 远端合集使用占位目标 demo-server（192.0.2.10 是文档保留地址，永不连通），
@@ -412,7 +413,7 @@ pub fn create_example_project() -> Result<()> {
     let project = Project {
         name: "example".to_string(),
         description: Some(
-            "示范工程：四本合集（Git / 构建 / Linux 远端 / 发布）展示各类步骤用法。\n\
+            "示范工程：七本合集（Git / 构建 / Linux 远端 / 发布 / 数据库 / 发版验证 / 定时任务）展示各类步骤用法。\n\
              看「👁 预览」即可，无需真的执行；demo-server 是占位目标，改成真实机器就能跑"
                 .to_string(),
         ),
@@ -471,12 +472,16 @@ pub fn create_example_project() -> Result<()> {
             "③ Linux 远端合集".to_string(),
             "④ 发布合集".to_string(),
             "⑤ 数据库与压缩合集".to_string(),
+            "⑥ 发版验证与自动回滚合集".to_string(),
+            "⑦ 定时任务合集".to_string(),
         ],
-        // 分组演示：本地构建 / 远端发布 各放两本；数据库运维独立成组
+        // 分组演示：本地构建 / 远端发布 各放两本；数据库运维 / 发版验证 / 定时巡检 独立成组
         groups: vec![
             "本地构建".to_string(),
             "远端发布".to_string(),
             "数据库运维".to_string(),
+            "发版验证".to_string(),
+            "定时巡检".to_string(),
         ],
         targets,
     };
@@ -654,8 +659,9 @@ pub fn create_example_project() -> Result<()> {
                 )
             },
         ],
+        // handler 名必须与 notify 字符串完全相等（engine 按 name 全等匹配，见 handlers 执行块）
         handlers: vec![demo_step(
-            "归档产物（handler：仅 Maven 真的构建了才执行）",
+            "归档产物",
             r"cmd /C if not exist backup mkdir backup && copy target\*.jar backup\",
         )],
         group: Some("本地构建".to_string()),
@@ -899,8 +905,9 @@ pub fn create_example_project() -> Result<()> {
                 "echo ${{ now.iso }} run=${{ run.id }} >> ${{ targets.demo-server.work_root }}/release.log",
             ),
         ],
+        // handler 名必须与 notify 字符串完全相等（engine 按 name 全等匹配，见 handlers 执行块）
         handlers: vec![demo_step(
-            "清理旧备份（只保留最近 5 份；仅上传真的传了新内容才执行）",
+            "清理旧备份",
             "ls -t /opt/demo/backup/app-*.jar | tail -n +6 | xargs -r rm",
         )],
         group: Some("远端发布".to_string()),
@@ -966,12 +973,161 @@ pub fn create_example_project() -> Result<()> {
         ..Default::default()
     };
 
+    // ── ⑥ 发版验证与自动回滚合集：步骤间传参 + when 条件分叉 + notify → handlers 收尾 ──
+    // 完整走一遍「发版 → 验证 → 按结果分叉」的经典链路：备份立足点 → 上传 → 重启 →
+    // 等健康 → 统计日志错误数（outputs 正则捕获）→ 两个 when 步骤二选一 → 各自通知对应 handler。
+    let verify_job = Job {
+        name: "⑥ 发版验证与自动回滚合集".to_string(),
+        project: "example".to_string(),
+        description: Some(
+            "演示：步骤间传参完整链路（outputs 正则捕获 stdout → ${{ env.* }} 引用）+ \n\
+             when 条件分叉（== / !=，暂无 > / < 数值比较）+ notify → handlers 收尾通知。\n\
+             统计最近 5000 行日志的 ERROR 数：0 → 分支① 发版成功；非 0 → 分支② 自动回滚。\n\
+             回滚用 ${{ now }} 精确取回本次运行打的备份（now 一次运行同值）。\n\
+             统计步骤失败 / 未捕获时变量为空串：== 0 不成立、!= 0 成立 → 恒走回滚（fail-safe）。\n\
+             notify 引用的 handler 名字必须与 handlers 里的步骤名完全一致，否则告警且不执行。\n\
+             demo-server 是占位目标（192.0.2.10）：先在 🎯 目标管理里改成真实机器"
+                .to_string(),
+        ),
+        target: Some("demo-server".to_string()),
+        environment: Some("prod".to_string()),
+        steps: vec![
+            demo_step(
+                "备份当前版本（${{ now }} 做后缀：一次运行同值 → 回滚步骤能用同一后缀取回）",
+                "mkdir -p ${{ targets.demo-server.work_root }}/backup && cp -a ${{ targets.demo-server.work_root }}/app.jar ${{ targets.demo-server.work_root }}/backup/app-${{ now }}.jar",
+            ),
+            Step {
+                step_type: StepType::Upload,
+                ..demo_step(
+                    "上传新版本（产物路径/文件名可与前面步骤的 outputs 传参拼接）",
+                    "target/app.jar -> ${{ targets.demo-server.work_root }}/app.jar",
+                )
+            },
+            demo_step("重启服务", "systemctl restart demo-app"),
+            Step {
+                step_type: StepType::Wait,
+                timeout: Some(120),
+                wait: Some(WaitProbe {
+                    mode: WaitMode::Tcp,
+                    target: "${{ targets.demo-server.host }}:8080".to_string(),
+                    interval_seconds: 5,
+                    fail_exit_code: None,
+                }),
+                ..demo_step("等待端口就绪（wait tcp，总限 2 分钟）", "")
+            },
+            Step {
+                outputs: [("HIT_COUNT".to_string(), r"HITS=(\S+)".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..demo_step(
+                    "统计最近 5000 行日志的 ERROR 数（outputs 正则捕获 stdout → HIT_COUNT；\n\
+                     管道尾是 xargs → grep -c 零匹配的退出码 1 不影响本步成功）",
+                    r#"tail -n 5000 ${{ targets.demo-server.work_root }}/logs/app.log | grep -c ERROR | xargs echo HITS="#,
+                )
+            },
+            Step {
+                condition: Some("${{ env.HIT_COUNT }} == 0".to_string()),
+                notify: vec!["发版成功通知".to_string()],
+                ..demo_step(
+                    "分支①：0 个错误 → 发版成功（when 值比较；未命中则本步跳过）",
+                    "echo '发版成功 ✅ 最近 5000 行日志无 ERROR'",
+                )
+            },
+            Step {
+                condition: Some("${{ env.HIT_COUNT }} != 0".to_string()),
+                notify: vec!["已自动回滚通知".to_string()],
+                ..demo_step(
+                    "分支②：有错误 → 自动回滚（条件只有 == / !=，> 0 写作 != 0）",
+                    "cp -a ${{ targets.demo-server.work_root }}/backup/app-${{ now }}.jar ${{ targets.demo-server.work_root }}/app.jar && systemctl restart demo-app && echo '发版失败，已自动回滚 🔴'",
+                )
+            },
+        ],
+        handlers: vec![
+            demo_step(
+                "发版成功通知",
+                r#"echo "[$(date '+%F %T')] run=${{ run.id }} 发版成功 ✅（真实场景：换成钉钉 / 企微 webhook curl）""#,
+            ),
+            demo_step(
+                "已自动回滚通知",
+                r#"echo "[$(date '+%F %T')] run=${{ run.id }} 发版失败，已自动回滚 🔴（真实场景：换成钉钉 / 企微 webhook curl）""#,
+            ),
+        ],
+        group: Some("发版验证".to_string()),
+        ..Default::default()
+    };
+
+    // ── ⑦ 定时任务合集：schedule 定时触发 + 每日拉日志扫错 + 有错才通知 ──
+    // 活文档演示：schedule 默认 enabled: false（真开起来每天凌晨 3 点会对占位目标
+    // 跑一次失败运行）；cron 语义 / 与 confirm 互斥 / 不补跑等约定见 scheduler 模块。
+    let schedule_job = Job {
+        name: "⑦ 定时任务合集".to_string(),
+        project: "example".to_string(),
+        description: Some(
+            "演示：schedule 定时触发（GUI 运行期间到点自动启动，此处默认暂停）+ \n\
+             每日巡检链路——download 拉日志留档 → 统计 ERROR 数（outputs 捕获）→\n\
+             when 分支：0 条静默通过；非 0 → notify → handler 告警通知。\n\
+             cron 5 段「分 时 日 月 周」或 @daily / @weekly / @hourly / @monthly。\n\
+             与 confirm 互斥（带确认门的流程不能定时）；错过 >5 分钟的触发不补跑。\n\
+             demo-server 是占位目标（192.0.2.10）：先在 🎯 目标管理里改成真实机器"
+                .to_string(),
+        ),
+        target: Some("demo-server".to_string()),
+        environment: Some("prod".to_string()),
+        // schedule 默认关：示范工程不该真的每天定时跑；要体验把 enabled 改 true 即可
+        schedule: Some(crate::models::JobSchedule {
+            cron: "0 3 * * *".to_string(),
+            enabled: false,
+        }),
+        steps: vec![
+            Step {
+                step_type: StepType::Download,
+                ..demo_step(
+                    "拉取应用日志留档（download + sha256 校验；文件名带日期防覆盖）",
+                    "logs/app.log -> downloaded/app-${{ now.date }}.log",
+                )
+            },
+            Step {
+                outputs: [("HIT_COUNT".to_string(), r"HITS=(\S+)".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..demo_step(
+                    "统计最近 5000 行日志的 ERROR 数（outputs 正则捕获 stdout → HIT_COUNT；\n\
+                     管道尾是 xargs → grep -c 零匹配的退出码 1 不影响本步成功）",
+                    r#"tail -n 5000 ${{ targets.demo-server.work_root }}/logs/app.log | grep -c ERROR | xargs echo HITS="#,
+                )
+            },
+            Step {
+                condition: Some("${{ env.HIT_COUNT }} == 0".to_string()),
+                ..demo_step(
+                    "分支①：0 个 ERROR → 一切正常（when 值比较；静默通过不通知）",
+                    "echo '✅ 每日巡检通过：最近 5000 行日志无 ERROR'",
+                )
+            },
+            Step {
+                condition: Some("${{ env.HIT_COUNT }} != 0".to_string()),
+                notify: vec!["错误告警".to_string()],
+                ..demo_step(
+                    "分支②：有 ERROR → 触发告警（notify → handlers 名字必须完全相等）",
+                    "echo '🔴 巡检发现 ERROR，触发告警通知'",
+                )
+            },
+        ],
+        handlers: vec![demo_step(
+            "错误告警",
+            r#"echo "[$(date '+%F %T')] run=${{ run.id }} 定时巡检发现 ERROR（真实场景：换成钉钉 / 企微 webhook curl）""#,
+        )],
+        group: Some("定时巡检".to_string()),
+        ..Default::default()
+    };
+
     for (file, job) in [
         ("git.yaml", git_job),
         ("build.yaml", build_job),
         ("linux.yaml", linux_job),
         ("deploy.yaml", deploy_job),
         ("db.yaml", db_job),
+        ("verify.yaml", verify_job),
+        ("schedule.yaml", schedule_job),
     ] {
         crate::storage::files::save_yaml(&dir.join("jobs").join(file), &job)?;
     }
@@ -1093,7 +1249,7 @@ mod tests {
             .expect("应能按原名发现流程");
         assert_eq!(je.path.file_name().unwrap(), "deploy-dev_h5.yaml");
 
-        // ── 示范工程：五本合集生成、可解析、能被发现 ──
+        // ── 示范工程：七本合集生成、可解析、能被发现 ──
         create_example_project().unwrap();
         let ex_dir = projects_dir().join("example");
         let p: Project = crate::storage::files::load_yaml(&ex_dir.join("project.yaml")).unwrap();
@@ -1106,19 +1262,24 @@ mod tests {
             "linux.yaml",
             "deploy.yaml",
             "db.yaml",
+            "verify.yaml",
+            "schedule.yaml",
         ] {
             let j: Job = crate::storage::files::load_yaml(&ex_dir.join("jobs").join(f)).unwrap();
             assert!(!j.steps.is_empty(), "{f} 应有示范步骤");
             names.push(j.name);
         }
         assert_eq!(p.jobs, names, "project.yaml 的 jobs 列表与合集文件一致");
-        // 分组演示：git/build → 本地构建；linux/deploy → 远端发布；db → 数据库运维（YAML 往返保真）
+        // 分组演示：git/build → 本地构建；linux/deploy → 远端发布；
+        // db → 数据库运维；verify → 发版验证；schedule → 定时巡检（YAML 往返保真）
         assert_eq!(
             p.groups,
             vec![
                 "本地构建".to_string(),
                 "远端发布".to_string(),
-                "数据库运维".to_string()
+                "数据库运维".to_string(),
+                "发版验证".to_string(),
+                "定时巡检".to_string()
             ]
         );
         let g: Job =

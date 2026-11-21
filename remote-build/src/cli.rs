@@ -61,7 +61,7 @@ fn print_help() {
          remote-build run-group <项目名> <组名> [--yes] [--from <流程名>]\n  \
          [...]                                         组运行：组内流程串行·失败即停（--from 从指定流程续跑）\n  \
          remote-build preview <项目名> <流程名>        干跑预览（展示解析后的命令，不执行）\n  \
-         remote-build regen-example                   重新生成示范工程 example（覆盖五本合集 yaml）"
+         remote-build regen-example                   重新生成示范工程 example（覆盖七本合集 yaml）"
     );
 }
 
@@ -69,7 +69,7 @@ fn print_help() {
 fn regen_example() {
     match config::create_example_project() {
         Ok(()) => println!(
-            "✅ 已重新生成示范工程: {}（git / build / linux / deploy / db 五本合集）",
+            "✅ 已重新生成示范工程: {}（git / build / linux / deploy / db / verify / schedule 七本合集）",
             config::projects_dir().join("example").display()
         ),
         Err(e) => {
@@ -618,6 +618,16 @@ fn preview(args: &[String]) {
             .collect::<Vec<_>>()
             .join(", ");
         println!("handlers（变更才触发）: {names}");
+    }
+    // 定时触发提示（调度器内嵌 GUI；CLI 无常驻调度）
+    if let Some(s) = &je.job.schedule {
+        let state = if s.enabled { "" } else { "（已暂停）" };
+        println!(
+            "⏰ 定时: {} {}{}（GUI 运行时自动触发）",
+            crate::scheduler::humanize(&s.cron),
+            s.cron.trim(),
+            state
+        );
     }
     // 工具版本要求偏差（mise 风格）
     {

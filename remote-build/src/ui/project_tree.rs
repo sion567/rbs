@@ -571,6 +571,13 @@ fn job_row(main: &mut MainState, ui: &mut egui::Ui, pi: usize, ji: usize, layer:
             main.job_dot_state(&main.projects[pi].project.name, &je.job.name),
         )
     };
+    // ⏰ 定时徽标：schedule 启用中的流程（悬停看人话描述与下次触发时刻）
+    let schedule_badge = main.projects[pi].jobs[ji]
+        .job
+        .schedule
+        .as_ref()
+        .filter(|s| s.enabled)
+        .map(|s| crate::scheduler::humanize(&s.cron));
     // 📄 强调"一个流程一个 yaml 文件"，与运行按钮的 ▶ 区分开；
     // 运行中的作业在名字后面带状态圆点（蓝闪/黄闪/绿/红，见 ui::status）。
     // 长流程名截断显示（悬停看全名），防止左栏被撑宽挤坏右侧布局
@@ -579,6 +586,10 @@ fn job_row(main: &mut MainState, ui: &mut egui::Ui, pi: usize, ji: usize, layer:
         let mut r = ui.selectable_label(selected, format!("📄 {shown}"));
         if shown != label {
             r = r.on_hover_text(&label);
+        }
+        if let Some(desc) = &schedule_badge {
+            r = r.on_hover_text(format!("{label}\n⏰ 定时: {desc}"));
+            ui.label("⏰").on_hover_text(format!("定时触发: {desc}"));
         }
         if let Some(st) = dot_state {
             let dark = !matches!(main.global.theme, crate::models::Theme::Light);

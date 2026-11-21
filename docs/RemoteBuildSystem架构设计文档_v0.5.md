@@ -1917,3 +1917,44 @@ UI 设置页：
 
 7. **日志保留**
    `log_retention_days` 默认多少天？7 天 / 30 天 / 不自动清理？
+
+## 20. 定时触发（v0.6 实施补充）
+
+无人值守的周期性流程：每天凌晨拉日志扫 ERROR 有则通知 / 每周全量打包验证构建没坏 /
+定期跑 dependency-check · npm audit 出漏洞列表。
+
+### 20.1 配置形态（Job 新字段）
+
+```yaml
+schedule:
+  cron: "0 3 * * *"     # 5 段「分 时 日 月 周」；@daily/@weekly/@hourly/@monthly/@yearly 别名
+  enabled: true          # 暂停开关（缺省 true）：false = 保留配置不触发
+```
+
+解析由 `cron` crate 承担（5 段自动补秒位归一）；星期字段口径 **1=周日 … 7=周六**
+（cron crate / chrono `num_days_from_sunday` 口径，与 vixie cron 的 0=周日 不同）。
+解析 / 下次时刻计算 / 人话描述（`每天 03:00` / `每 15 分钟`）在 `src/scheduler.rs`（纯逻辑 +
+单测）；到点启动在 `app.rs` 的 `tick_schedule` / `fire_scheduled`。
+
+### 20.2 调度器宿主与语义（已拍板）
+
+- **内嵌 GUI**：调度器随 app 主循环每帧检查（`show()` 里与 `poll_watch` 并列），
+  空闲帧 2s 心跳保证最小化也能触发，cron 分钟级精度足够。app 未运行 = 不触发。
+- **与 confirm 互斥**：带确认门（`confirm`）的流程禁止配 schedule——编辑器双向
+  禁用（有 schedule 禁「＋确认门」、有 confirm 禁「⏰ 定时」）；调度器 tick 兜底
+  （手改 YAML 绕过时跳过 + 控制台 ⚠）：无人值守宁可漏跑不可绕过防手滑门。
+- **不补跑**：计划时刻已过超过 5 分钟（`MISSED_GRACE_SECS`）视为陈旧（休眠 /
+  关机期间错过），跳过并重算下次，不追补执行。
+- **不排队不叠加**：GUI 单运行槽，到点时有流程在跑 → 本次跳过（控制台 + 状态栏提示）。
+- 触发路径复用 `auto_rerun` 模式（按名定位 → 置选中 → 直通 `launch_run`），
+  历史入库 `trigger = "schedule"`（§11.2 `trigger_type` 预留值的落点）；
+  通知（成功/失败按 §9 全局 notify 开关）与日志文件复用普通运行链路。
+
+### 20.3 UI 入口
+
+- 流程编辑器第三行「⏰ 定时」：cron 输入（实时校验 ⚠）+ 启用勾选 + 下次触发预览
+  （人话 + 时刻）；项目树流程行 `⏰` 徽标（悬停看描述）。
+- ⚙ 设置 → 「⏰ 定时」tab：跨项目列出已配 schedule 的流程——启用开关（原子写回
+  job yaml）、下次触发、上次定时运行结果（SQLite 按 trigger=schedule 过滤）、
+  confirm 冲突 ⚠ 与无效 cron ⚠。
+- CLI `preview` 通知区打印一行定时信息（调度本身不进 CLI：无 GUI 无调度）。

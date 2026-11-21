@@ -14,6 +14,7 @@ mod models;
 mod notify;
 mod pack;
 mod runlock;
+mod scheduler;
 mod secrets;
 mod storage;
 mod transport;

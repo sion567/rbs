@@ -10,6 +10,7 @@ use crate::models::{Tool, ToolType, ToolsFile};
 use anyhow::anyhow;
 use eframe::egui;
 use egui::Color32;
+use std::collections::HashMap;
 
 const TOOL_TYPES: [&str; 4] = [
     "system（系统 PATH）",
@@ -128,6 +129,7 @@ pub enum SettingsTab {
     #[default]
     Tools,
     Global,
+    Schedule,
     History,
 }
 
@@ -230,22 +232,25 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
         .default_width(780.0)
         .default_height(560.0)
         .show(ctx, |ui| {
-            // ── 窗口级 tab：工具管理 / 全局配置 / 运行历史 ──
+            // ── 窗口级 tab：工具管理 / 全局配置 / 定时 / 运行历史 ──
             //（PuTTY 不再单开 tab：套件目录配置并入工具管理的 putty 条目表单）
             let tab_idx = match main.settings_tab {
                 SettingsTab::Tools => 0,
                 SettingsTab::Global => 1,
-                SettingsTab::History => 2,
+                SettingsTab::Schedule => 2,
+                SettingsTab::History => 3,
             };
             let section_tabs = vec![
                 "🔧 工具管理".to_string(),
                 "⚙ 全局配置".to_string(),
+                "⏰ 定时".to_string(),
                 "🕘 运行历史".to_string(),
             ];
-            if let Some(i) = tab_row(ui, &section_tabs, tab_idx, &[true, true, true]) {
+            if let Some(i) = tab_row(ui, &section_tabs, tab_idx, &[true, true, true, true]) {
                 main.settings_tab = match i {
                     1 => SettingsTab::Global,
-                    2 => SettingsTab::History,
+                    2 => SettingsTab::Schedule,
+                    3 => SettingsTab::History,
                     _ => SettingsTab::Tools,
                 };
             }
@@ -324,6 +329,7 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
                     tool_editor(ui, main);
                 }
                 SettingsTab::Global => global_section(ctx, ui, main),
+                SettingsTab::Schedule => schedule_section(ui, main),
                 SettingsTab::History => history_section(ui, main),
             };
             ui.allocate_ui(egui::vec2(ui.available_width(), SETTINGS_CONTENT_H), |ui| {
@@ -994,9 +1000,9 @@ fn global_section(
     ui.heading("示范工程");
     ui.horizontal(|ui| {
         if ui
-            .button("重新生成 example（五本示范合集）")
+            .button("重新生成 example（七本示范合集）")
             .on_hover_text(
-                "覆盖 projects/example 下的 project.yaml 与 git/build/linux/deploy/db 五本合集 yaml。\n\
+                "覆盖 projects/example 下的 project.yaml 与 git/build/linux/deploy/db/verify/schedule 七本合集 yaml。\n\
                  只影响示范工程，你自己的项目不动",
             )
             .clicked()
@@ -1004,7 +1010,7 @@ fn global_section(
             match crate::config::create_example_project() {
                 Ok(()) => {
                     main.status_msg = Some(
-                        "示范工程已重新生成（Git / 构建 / Linux / 发布 / 数据库 五本合集）"
+                        "示范工程已重新生成（Git / 构建 / Linux / 发布 / 数据库 / 发版验证 / 定时任务 七本合集）"
                             .to_string(),
                     );
                     main.reload();
@@ -1012,7 +1018,7 @@ fn global_section(
                 Err(e) => main.status_msg = Some(format!("重新生成失败: {e}")),
             }
         }
-        ui.weak("Git / 构建 / Linux 远端 / 发布 / 数据库 五本合集，点「👁 预览」当活文档看");
+        ui.weak("Git / 构建 / Linux 远端 / 发布 / 数据库 / 发版验证 / 定时任务 七本合集，点「👁 预览」当活文档看");
     });
 }
 
@@ -1281,6 +1287,175 @@ fn notify_test_ctx() -> crate::notify::NotifyCtx {
 }
 
 // ---------------------------------------------------------------------------
+// 定时触发（schedule，GUI 内嵌调度器）
+// ---------------------------------------------------------------------------
+
+/// 「⏰ 定时」页：跨项目列出已配 schedule 的流程——启用开关（写回 job yaml）、
+/// 人话描述、下次触发时刻、上次定时运行结果。
+fn schedule_section(ui: &mut egui::Ui, main: &mut MainState) {
+    ui.colored_label(
+        Color32::from_rgb(230, 180, 80),
+        "调度器内嵌 GUI：app 需保持运行（可最小化）；错过的触发不补跑；有流程在跑时跳过本次。\
+         带确认门（confirm）的流程不能定时。",
+    );
+    ui.horizontal(|ui| {
+        if ui.button("⟳ 刷新").clicked() {
+            main.schedule_last_runs = None; // 清缓存 → 下方重新加载
+        }
+        ui.weak(format!("{} 条定时配置", main.schedule_cache.len()));
+    });
+    ui.separator();
+
+    // 上次定时运行结果：懒加载（与运行历史同一套 SQLite，只看 trigger=schedule 的行）
+    if main.schedule_last_runs.is_none() {
+        #[cfg(feature = "sqlite")]
+        {
+            main.schedule_last_runs = Some(
+                main.runtime
+                    .block_on(async { crate::storage::sqlite::recent_runs(200).await })
+                    .unwrap_or_default(),
+            );
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            main.schedule_last_runs = Some(Vec::new());
+        }
+    }
+    // 渲染前快照（闭包内要 &mut main 落盘启用开关，不能持有 main 的借用）：
+    // - 定时缓存克隆一份（条目极小，设置页每开一次克隆一次可接受）
+    // - 每个流程最近一次定时运行（recent_runs 按 id 倒序 → or_insert 保留最新）转 owned
+    let cache = main.schedule_cache.clone();
+    let mut last_status: HashMap<String, (String, String)> = HashMap::new();
+    for r in main
+        .schedule_last_runs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.trigger == "schedule")
+    {
+        let status = match r.status.as_str() {
+            "success" => "✅",
+            "success-warn" => "⚠",
+            "failed" => "❌",
+            "cancelled" => "🚫",
+            "timeout" => "⏱",
+            _ => "…",
+        };
+        let started = chrono::DateTime::parse_from_rfc3339(&r.started_at)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| r.started_at.clone());
+        last_status
+            .entry(format!("{}/{}", r.project, r.job))
+            .or_insert((status.to_string(), started));
+    }
+
+    if cache.is_empty() {
+        ui.weak("（没有任何流程配置定时——流程编辑器第三行「⏰ 定时」添加）");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("schedule_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new("schedule_grid")
+                .num_columns(5)
+                .spacing([14.0, 3.0])
+                .show(ui, |ui| {
+                    ui.strong("项目/流程");
+                    ui.strong("cron");
+                    ui.strong("启用");
+                    ui.strong("下次触发");
+                    ui.strong("上次定时运行");
+                    ui.end_row();
+                    for e in &cache {
+                        let key = format!("{}/{}", e.project, e.job);
+                        if e.confirm_conflict {
+                            ui.colored_label(Color32::from_rgb(230, 180, 80), format!("⚠ {key}"))
+                                .on_hover_text(
+                                    "流程配置了确认门（confirm）：与 schedule 互斥，定时不会触发\n\
+                                     ——编辑器里删除确认门，或删掉 schedule",
+                                );
+                        } else {
+                            ui.monospace(&key);
+                        }
+
+                        if e.spec.is_none() {
+                            ui.colored_label(
+                                Color32::from_rgb(230, 120, 90),
+                                format!("⚠ 无效 cron: {}", e.cron.trim()),
+                            );
+                        } else {
+                            ui.label(format!(
+                                "{}（{}）",
+                                crate::scheduler::humanize(&e.cron),
+                                e.cron.trim()
+                            ));
+                        }
+
+                        // 启用开关：写回 job yaml（原子保存）+ 置 dirty 重算下次
+                        let mut enabled = e.enabled && !e.confirm_conflict;
+                        let resp = ui.add_enabled(
+                            e.spec.is_some() && !e.confirm_conflict,
+                            egui::Checkbox::new(&mut enabled, ""),
+                        )
+                        .on_hover_text("勾选 = 启用；取消 = 暂停（配置保留）");
+                        if resp.changed() {
+                            apply_schedule_enabled(main, &e.project, &e.job, enabled);
+                        }
+
+                        ui.weak(if e.confirm_conflict {
+                            "（确认门冲突）".to_string()
+                        } else if e.spec.is_none() {
+                            "（cron 无效）".to_string()
+                        } else if !e.enabled {
+                            "已暂停".to_string()
+                        } else {
+                            e.next
+                                .map(|t| t.format("%m-%d %H:%M").to_string())
+                                .unwrap_or_else(|| "—".into())
+                        });
+
+                        ui.weak(match last_status.get(&key) {
+                            Some((icon, started)) => format!("{icon} {started}"),
+                            None => "—".into(),
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// 定时页启用开关的落盘：改内存 job → 原子写 yaml → 置 dirty（tick 前重算下次）。
+fn apply_schedule_enabled(main: &mut MainState, project: &str, job: &str, enabled: bool) {
+    let Some(pi) = main.projects.iter().position(|p| p.project.name == project) else {
+        return;
+    };
+    let Some(je) = main.projects[pi]
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.name == job)
+    else {
+        return;
+    };
+    let Some(s) = je.job.schedule.as_mut() else { return };
+    s.enabled = enabled;
+    match crate::storage::files::save_yaml(&je.path, &je.job) {
+        Ok(()) => {
+            main.schedule_dirty = true;
+            main.status_msg = Some(format!(
+                "已{}「{project}/{job}」的定时",
+                if enabled { "启用" } else { "暂停" }
+            ));
+        }
+        Err(e) => main.status_msg = Some(format!("保存失败: {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 运行历史（SQLite，§11.2）：最近运行列表（kamal audit 最小形态——先有列表，再谈详情）
 // ---------------------------------------------------------------------------
 
@@ -1375,6 +1550,7 @@ fn history_section(ui: &mut egui::Ui, main: &mut MainState) {
                         ui.label(format!("{}/{}", r.project, r.job));
                         ui.label(r.target.clone().unwrap_or_else(|| "—".into()));
                         ui.weak(match r.trigger.as_str() {
+                            "schedule" => "⏰ 定时",
                             "watch" => "👀 监听",
                             "cli" => "终端",
                             _ => "手动",

@@ -1,5 +1,28 @@
 # TODO
 
+## 2026-11-21 定时触发（schedule 字段 + GUI 内嵌调度器）
+
+### ✅ 定时触发全链路
+
+- **动机**：每天凌晨自动拉日志扫 ERROR 有则通知 / 每周全量打包验证构建没坏 /
+  定期跑 dependency-check · npm audit——无人值守的周期性流程。
+- **形态**：`Job.schedule: Option<JobSchedule>`（`cron` 表达式 + `enabled` 暂停开关，
+  serde default 往返兼容旧 YAML）；解析 / 下次时刻 / 人话描述在 `src/scheduler.rs`
+  （`cron = "0.13"` crate，5 段自动补秒位，@daily/@weekly/@hourly/@monthly/@yearly 别名；
+  星期口径 1=周日…7=周六，与 vixie cron 不同，单测锁定）。
+- **拍板语义**：调度器内嵌 GUI（每帧 tick，2s 心跳，最小化可用；app 未运行 = 不触发）；
+  **confirm 与 schedule 互斥**（编辑器双向禁用 + tick 兜底跳过 ⚠，无人值守不绕防手滑门）；
+  错过 >5 分钟（`MISSED_GRACE_SECS`）不补跑只重算；有流程在跑跳过本次不排队；
+  触发走 `auto_rerun` 同款路径，历史入库 `trigger = "schedule"`（§11.2 预留值落点）。
+- **UI**：流程编辑器第三行「⏰ 定时」（cron 实时校验 + 下次触发预览）；
+  项目树 `⏰` 徽标；⚙ 设置新增「⏰ 定时」tab（跨项目列表：启用开关原子写回 yaml、
+  下次触发、上次定时运行结果、冲突 ⚠）；历史 tab trigger 映射加「⏰ 定时」。
+- **示范工程 ⑦ 定时任务合集**（分组「定时巡检」）：schedule 默认暂停 +
+  download 拉日志留档 → outputs 统计 ERROR → when 分支静默通过/告警通知的活文档链路；
+  合集文案七本化（cli / settings / project 描述）。
+- **单测**：scheduler 解析/别名等价/5 段归一/星期口径/humanize/宽限窗 + models
+  schedule 往返；UI 快照因设置页 tab 条变化重录。
+
 ## 2026-11-13 二次反馈（未保存闪烁 / pack 40G / 工程树拖拽排序）
 
 ### ✅ `● 未保存` 闪烁（第七轮节流引入的 bug）+ Save 按钮黄色化
