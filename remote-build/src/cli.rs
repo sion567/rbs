@@ -640,7 +640,7 @@ fn preview(args: &[String]) {
                 .and_then(|t| t.version.clone())
                 .unwrap_or_default();
             match crate::version::version_matches(req, &detected) {
-                Ok(true) => println!("工具版本: {name} {detected} 满足 {req} ✓"),
+                Ok(true) => println!("工具版本: {name} {detected} 满足 {req} ✔"),
                 Ok(false) => println!(
                     "⚠ 工具版本偏差: {name} 需要 {req}，探测快照 {detected}\
                      （预览不发进程；运行时以自动自检现算值为准并拦截）"
@@ -680,19 +680,19 @@ fn preview(args: &[String]) {
                 );
             }
             if let Some((s, d)) = &p.pack {
-                println!("    ⧉ 打包 {s} -> {d}");
+                println!("    📦 打包 {s} -> {d}");
             }
             for (k, pat) in &p.outputs {
-                println!("    ⇩ 捕获输出 {k} ← /{pat}/");
+                println!("    ↓ 捕获输出 {k} ← /{pat}/");
             }
             if !p.notify.is_empty() {
-                println!("    ⇮ notify: {}", p.notify.join(","));
+                println!("    🔔 notify: {}", p.notify.join(","));
             }
             for (env_name, cred_key) in &p.secret_env {
                 println!("    🔒 {env_name} ← 凭据 {cred_key}（运行时取自凭据管理器）");
             }
             if let Some(w) = &p.wait_note {
-                println!("    ⏲ 探测: {w}");
+                println!("    ⏱ 探测: {w}");
             }
         }
         for w in &p.warnings {

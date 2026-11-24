@@ -188,7 +188,7 @@ pub struct MainState {
     /// clone / 更新代码完成都会走 reload，分支随之刷新
     pub git_branches: std::collections::HashMap<String, Option<String>>,
     /// 是否 git 仓库缓存（reload 时 stat 一次 local_path/.git）：
-    /// 项目名 → 是否仓库。树上的 ⎇ 徽标每帧都要用，渲染路径 stat 不得——
+    /// 项目名 → 是否仓库。树上的 Git 徽标每帧都要用，渲染路径 stat 不得——
     /// local_path 指向网络盘/断开路径时一次 stat 可阻塞数秒（「卡卡的」典型根源，
     /// validation 缓存修过一轮但漏了这处），与 git_branches 同批缓存
     pub git_repos: std::collections::HashMap<String, bool>,
@@ -549,8 +549,9 @@ impl MainState {
                         field: "category".to_string(),
                         message: format!(
                             "归类与目录不一致：归类链字段是「{field}」，配置目录实际在 {}——\
-                             右键工程 → 🗂 移入项目（保持预填值）确认一次即可搬回",
-                            e.dir.display()
+                             右键工程 → {} 移入项目（保持预填值）确认一次即可搬回",
+                            e.dir.display(),
+                            crate::ui::icons::ICON_FOLDER
                         ),
                     });
                 }
@@ -559,7 +560,7 @@ impl MainState {
             .collect();
         // 当前分支随 reload 刷新：clone / 更新代码完成都会走 reload；
         // 与 validation 同理，不在悬停时每帧读 .git/HEAD。
-        // 是否 git 仓库同批缓存（⎇ 徽标 / 更新代码菜单用，渲染路径禁止 stat）
+        // 是否 git 仓库同批缓存（Git 徽标 / 更新代码菜单用，渲染路径禁止 stat）
         self.git_branches = self
             .projects
             .iter()
@@ -1595,7 +1596,10 @@ impl MainState {
                     .unwrap_or_default();
                 match crate::version::version_matches(req, &detected) {
                     Ok(true) => self.console.push_line(
-                        format!("工具版本: {name} {detected} 满足 {req} ✓"),
+                        format!(
+                            "工具版本: {name} {detected} 满足 {req} {}",
+                            crate::ui::icons::ICON_OK
+                        ),
                         Role::Info,
                     ),
                     Ok(false) => self.console.push_line(
@@ -1655,15 +1659,15 @@ impl MainState {
                 }
                 if let Some((s, d)) = &p.pack {
                     self.console
-                        .push_line(format!("    ⧉ 打包 {s} -> {d}"), Role::Stdout);
+                        .push_line(format!("    📦 打包 {s} -> {d}"), Role::Stdout);
                 }
                 for (k, pat) in &p.outputs {
                     self.console
-                        .push_line(format!("    ⇩ 捕获输出 {k} ← /{pat}/"), Role::Stdout);
+                        .push_line(format!("    ↓ 捕获输出 {k} ← /{pat}/"), Role::Stdout);
                 }
                 if !p.notify.is_empty() {
                     self.console.push_line(
-                        format!("    ⇮ notify: {}", p.notify.join(",")),
+                        format!("    🔔 notify: {}", p.notify.join(",")),
                         Role::Stdout,
                     );
                 }
@@ -1675,7 +1679,10 @@ impl MainState {
                 }
                 if let Some(w) = &p.wait_note {
                     self.console
-                        .push_line(format!("    ⏲ 探测: {w}"), Role::Stdout);
+                        .push_line(
+                            format!("    {} 探测: {w}", crate::ui::icons::ICON_TIMER),
+                            Role::Stdout,
+                        );
                 }
                 if p.working_dir != workspace && !p.working_dir.as_os_str().is_empty() {
                     self.console.push_line(

@@ -309,7 +309,7 @@ pub(crate) async fn upload_step(
         }
         log.line(
             transport::Stream::Stdout,
-            format!("[verify] {} 个文件 sha256 全部一致 ✓", uploaded.len()),
+            format!("[verify] {} 个文件 sha256 全部一致 ✔", uploaded.len()),
         );
     }
     Ok((transport::ExitStatus::from_code(0), uploaded_any))
@@ -387,7 +387,7 @@ pub(crate) async fn download_step(
         }
         log.line(
             transport::Stream::Stdout,
-            format!("[verify] {} 个文件 sha256 全部一致 ✓", paths.len()),
+            format!("[verify] {} 个文件 sha256 全部一致 ✔", paths.len()),
         );
     }
     Ok(transport::ExitStatus::from_code(0))

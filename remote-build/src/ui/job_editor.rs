@@ -274,9 +274,9 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
                     .desired_width(dir_width)
                     .hint_text("D:\\workspace\\my-project"),
             );
-            if ui.button("📂 浏览…").clicked() {
+            if ui.button(crate::ui::labels::BTN_BROWSE).clicked() {
                 // 起点 = 输入框当前路径（所有浏览按钮统一约定）
-                if let Some(dir) = crate::ui::pick_folder(&project.local_path, "选择项目本地目录") {
+                if let Some(dir) = crate::ui::pick_folder(&project.local_path, crate::ui::labels::TITLE_PICK_PROJECT_DIR) {
                     project.local_path = dir.to_string_lossy().to_string();
                 }
             }
@@ -471,7 +471,7 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
                     let confirm_on = job.confirm.is_some();
                     ui.add_enabled_ui(!confirm_on, |ui| {
                         if ui
-                            .small_button("⏰ 定时")
+                            .small_button(crate::ui::labels::BTN_SCHEDULE)
                             .on_hover_text(if confirm_on {
                                 "已配置确认门（confirm）：定时触发无人值守，与确认门互斥——\n先🗑删除确认门再添加定时"
                             } else {
@@ -491,7 +491,7 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
             ui.separator();
             // 与 ⚙ 设置窗口的「🔧 工具管理」页同名：这里是一键直达本项目的工具覆盖页
             if ui
-                .button("🔧 工具管理")
+                .button(crate::ui::labels::BTN_TOOL_MANAGER)
                 .on_hover_text("管理本项目的工具覆盖（写入 project.yaml 的 tools 段）；\n机器级工具在 ⚙ 设置 → 🔧 工具管理 → 🌐 全局")
                 .clicked()
             {
@@ -500,7 +500,7 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
             // 「变量语法」入口已上移到主工具栏（❓，⚙ 设置 / 🎯 目标旁）：
             // 语法速查是全局参考，不该只挂在流程编辑器里
             ui.separator();
-            if ui.button("＋ 新建流程").clicked() {
+            if ui.button(crate::ui::labels::BTN_NEW_JOB).clicked() {
                 create_job_requested = true;
                 main.new_job.message = None;
                 main.new_job.name.clear();
@@ -644,7 +644,8 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
         let bufs = &mut main.project_edit;
         let total_vars: usize = project.variables.values().map(|g| g.vars.len()).sum();
         let header = egui::CollapsingHeader::new(egui::RichText::new(format!(
-            "⛁ 变量表（{} 个变量组 / {} 个变量）",
+            "{} 变量表（{} 个变量组 / {} 个变量）",
+            crate::ui::icons::ICON_VAR_TABLE,
             project.variables.len(),
             total_vars
         )))
@@ -654,119 +655,136 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!running, |ui| {
             header.show(ui, |ui| {
                 ui.weak("${{ variables.键 }} 按当前流程的「变量组」从这里取值；改动随 💾 Save 写入 project.yaml。");
-                let mut gnames: Vec<String> = project.variables.keys().cloned().collect();
-                gnames.sort();
-                for gname in &gnames {
-                    let Some(group) = project.variables.get_mut(gname) else {
-                        continue;
-                    };
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.strong(gname);
-                        // 改组名：缓冲 + ✓ 确认（被其他流程引用时拒绝）
-                        let ren = bufs.var_group_rename.entry(gname.clone()).or_default();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(ren)
-                                .desired_width(110.0)
-                                .hint_text("新组名"),
-                        );
-                        if resp.changed()
-                            && !ren.trim().is_empty()
-                            && ren.trim() != gname
-                            && env_refs_other.get(gname).copied().unwrap_or(0) > 0
-                        {
-                            main.status_msg = Some(format!(
-                                "⚠ 变量组「{gname}」被其他 {} 个流程引用，先在那些流程里换组再改名",
-                                env_refs_other[gname]
-                            ));
-                            ren.clear();
-                        } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            || ui.small_button("✓").clicked()
-                        {
-                            let new_name = ren.trim().to_string();
-                            if !new_name.is_empty() && &new_name != gname {
-                                var_rename_group = Some((gname.clone(), new_name));
-                            }
+                // 表体限高自滚：顶部区（项目行 / 本表）不在 ScrollArea 里，条目一多
+                // 溢出只会被面板裁掉、连滚动条都没有（真实踩坑：变量多时下半截够不着）；
+                // 超出 max_height 出滚动条，内容少时收缩为自然高度、外观不变
+                egui::ScrollArea::vertical()
+                    .id_salt("variables_table_scroll")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                    let mut gnames: Vec<String> = project.variables.keys().cloned().collect();
+                    gnames.sort();
+                    for gname in &gnames {
+                        let Some(group) = project.variables.get_mut(gname) else {
+                            continue;
+                        };
+                        ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(gname);
+                                // 改组名：缓冲 + 「改名」按钮/回车确认（被其他流程引用时拒绝）。
+                                // 按钮不用 ✓：U+2713 在 msyh 字体链下缺字形渲染成空白，
+                                // 用户会看到一个"没有名字的按钮"（⌃ 豆腐块的同一坑，见 chevron_icon）
+                                let ren = bufs.var_group_rename.entry(gname.clone()).or_default();
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(ren)
+                                        .desired_width(110.0)
+                                        .hint_text("新组名"),
+                                );
+                                if resp.changed()
+                                    && !ren.trim().is_empty()
+                                    && ren.trim() != gname
+                                    && env_refs_other.get(gname).copied().unwrap_or(0) > 0
+                                {
+                                    main.status_msg = Some(format!(
+                                        "⚠ 变量组「{gname}」被其他 {} 个流程引用，先在那些流程里换组再改名",
+                                        env_refs_other[gname]
+                                    ));
+                                    ren.clear();
+                                } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    || ui
+                                        .small_button("改名")
+                                        .on_hover_text("应用上面输入的新组名（回车等效）；改名后 💾 Save 落盘")
+                                        .clicked()
+                                {
+                                    let new_name = ren.trim().to_string();
+                                    if !new_name.is_empty() && &new_name != gname {
+                                        var_rename_group = Some((gname.clone(), new_name));
+                                    }
+                                }
+                                if bufs.var_del_armed.as_deref() == Some(gname.as_str()) {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 120, 90),
+                                        format!("删除「{gname}」？"),
+                                    );
+                                    if ui.small_button("确认").clicked() {
+                                        var_del_group = Some(gname.clone());
+                                    }
+                                    if ui.small_button("取消").clicked() {
+                                        bufs.var_del_armed = None;
+                                    }
+                                } else if ui
+                                    .small_button("🗑")
+                                    .on_hover_text("删除此变量组（需二次确认；组仍被流程引用时会拒绝）")
+                                    .clicked()
+                                {
+                                    bufs.var_del_armed = Some(gname.clone());
+                                }
+                            });
+                        // 键值行：键名排序展示（HashMap 迭代序每帧乱跳，行会闪）
+                        let mut keys: Vec<String> = group.vars.keys().cloned().collect();
+                        keys.sort();
+                        for k in &keys {
+                            ui.horizontal(|ui| {
+                                let Some(val) = group.vars.get_mut(k) else {
+                                    return;
+                                };
+                                // 改键名 = 收集动作（渲染后校验重名再换键）
+                                let mut kb = k.clone();
+                                let k_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut kb)
+                                        .desired_width(160.0)
+                                        .hint_text("键，如 REGISTRY"),
+                                );
+                                if k_resp.changed() && kb != *k && !kb.trim().is_empty() {
+                                    var_key_rename = Some((gname.clone(), k.clone(), kb.trim().to_string()));
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(val)
+                                        .desired_width(ui.available_width() - 40.0)
+                                        .hint_text("值"),
+                                );
+                                if ui.small_button("🗑").clicked() {
+                                    var_del = Some((gname.clone(), k.clone()));
+                                }
+                            });
                         }
-                        if bufs.var_del_armed.as_deref() == Some(gname.as_str()) {
-                            ui.colored_label(
-                                Color32::from_rgb(230, 120, 90),
-                                format!("删除「{gname}」？"),
-                            );
-                            if ui.small_button("确认").clicked() {
-                                var_del_group = Some(gname.clone());
-                            }
-                            if ui.small_button("取消").clicked() {
-                                bufs.var_del_armed = None;
-                            }
-                        } else if ui.small_button("🗑").clicked() {
-                            bufs.var_del_armed = Some(gname.clone());
-                        }
-                    });
-                    // 键值行：键名排序展示（HashMap 迭代序每帧乱跳，行会闪）
-                    let mut keys: Vec<String> = group.vars.keys().cloned().collect();
-                    keys.sort();
-                    for k in &keys {
+                        // ＋变量行：键值缓冲（组名键控）
+                        let nk = bufs.var_new_key.entry(gname.clone()).or_default();
+                        let nv = bufs.var_new_val.entry(gname.clone()).or_default();
                         ui.horizontal(|ui| {
-                            let Some(val) = group.vars.get_mut(k) else {
-                                return;
-                            };
-                            // 改键名 = 收集动作（渲染后校验重名再换键）
-                            let mut kb = k.clone();
-                            let k_resp = ui.add(
-                                egui::TextEdit::singleline(&mut kb)
-                                    .desired_width(160.0)
-                                    .hint_text("键，如 REGISTRY"),
-                            );
-                            if k_resp.changed() && kb != *k && !kb.trim().is_empty() {
-                                var_key_rename = Some((gname.clone(), k.clone(), kb.trim().to_string()));
-                            }
                             ui.add(
-                                egui::TextEdit::singleline(val)
-                                    .desired_width(ui.available_width() - 40.0)
-                                    .hint_text("值"),
+                                egui::TextEdit::singleline(nk)
+                                    .desired_width(160.0)
+                                    .hint_text("新键名"),
                             );
-                            if ui.small_button("🗑").clicked() {
-                                var_del = Some((gname.clone(), k.clone()));
+                            ui.add(
+                                egui::TextEdit::singleline(nv)
+                                    .desired_width(200.0)
+                                    .hint_text("值（可含 ${{ … }} 占位符）"),
+                            );
+                            if ui.small_button("＋变量").clicked() && !nk.trim().is_empty() {
+                                var_add = Some(gname.clone());
                             }
                         });
                     }
-                    // ＋变量行：键值缓冲（组名键控）
-                    let nk = bufs.var_new_key.entry(gname.clone()).or_default();
-                    let nv = bufs.var_new_val.entry(gname.clone()).or_default();
+                    ui.add_space(4.0);
+                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(nk)
+                            egui::TextEdit::singleline(&mut bufs.vars_new_group)
                                 .desired_width(160.0)
-                                .hint_text("新键名"),
+                                .hint_text("新变量组名，如 prod"),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(nv)
-                                .desired_width(200.0)
-                                .hint_text("值（可含 ${{ … }} 占位符）"),
-                        );
-                        if ui.small_button("＋变量").clicked() && !nk.trim().is_empty() {
-                            var_add = Some(gname.clone());
+                        if ui
+                            .small_button("＋新建变量组")
+                            .on_hover_text("同一流程换组即换一套参数（私服地址 / 部署目录等）；建好后在流程第 2 行「变量组」下拉选用")
+                            .clicked()
+                            && !bufs.vars_new_group.trim().is_empty()
+                        {
+                            var_add_group = true;
                         }
                     });
-                }
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut bufs.vars_new_group)
-                            .desired_width(160.0)
-                            .hint_text("新变量组名，如 prod"),
-                    );
-                    if ui
-                        .small_button("＋新建变量组")
-                        .on_hover_text("同一流程换组即换一套参数（私服地址 / 部署目录等）；建好后在流程第 2 行「变量组」下拉选用")
-                        .clicked()
-                        && !bufs.vars_new_group.trim().is_empty()
-                    {
-                        var_add_group = true;
-                    }
-                });
+                    });
             });
         });
     }
@@ -853,39 +871,47 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!running, |ui| {
             header.show(ui, |ui| {
                 ui.weak("表达式：\">=21\" 段比较、\"22\" 前缀匹配 22.x、\"22.1.3\" 精确；工具名须在 ⚙ 设置的工具清单里。");
-                let mut names: Vec<String> = project.tools_require.keys().cloned().collect();
-                names.sort();
-                for name in &names {
+                // 表体限高自滚：顶部区（项目行 / 本表）不在 ScrollArea 里，条目一多
+                // 溢出只会被面板裁掉、连滚动条都没有（真实踩坑：变量多时下半截够不着）；
+                // 超出 max_height 出滚动条，内容少时收缩为自然高度、外观不变
+                egui::ScrollArea::vertical()
+                    .id_salt("tools_require_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                    let mut names: Vec<String> = project.tools_require.keys().cloned().collect();
+                    names.sort();
+                    for name in &names {
+                        ui.horizontal(|ui| {
+                            ui.monospace(name);
+                            let Some(expr) = project.tools_require.get_mut(name) else {
+                                return;
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(expr)
+                                    .desired_width(160.0)
+                                    .hint_text("\">=21\""),
+                            );
+                            if ui.small_button("🗑").clicked() {
+                                tr_del = Some(name.clone());
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
-                        ui.monospace(name);
-                        let Some(expr) = project.tools_require.get_mut(name) else {
-                            return;
-                        };
                         ui.add(
-                            egui::TextEdit::singleline(expr)
+                            egui::TextEdit::singleline(&mut bufs.tr_new_name)
+                                .desired_width(160.0)
+                                .hint_text("工具名，如 java"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut bufs.tr_new_expr)
                                 .desired_width(160.0)
                                 .hint_text("\">=21\""),
                         );
-                        if ui.small_button("🗑").clicked() {
-                            tr_del = Some(name.clone());
+                        if ui.small_button("＋要求").clicked() && !bufs.tr_new_name.trim().is_empty() {
+                            tr_add = true;
                         }
                     });
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut bufs.tr_new_name)
-                            .desired_width(160.0)
-                            .hint_text("工具名，如 java"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut bufs.tr_new_expr)
-                            .desired_width(160.0)
-                            .hint_text("\">=21\""),
-                    );
-                    if ui.small_button("＋要求").clicked() && !bufs.tr_new_name.trim().is_empty() {
-                        tr_add = true;
-                    }
-                });
+                    });
             });
         });
     }
@@ -1054,7 +1080,7 @@ pub fn show_new_job_window(ctx: &egui::Context, main: &mut MainState) {
     if open {
         crate::ui::modal_backdrop(ctx, "mask_new_job");
     }
-    crate::ui::centered_window(egui::Window::new("＋ 新建流程"), ctx)
+    crate::ui::centered_window(egui::Window::new(crate::ui::labels::BTN_NEW_JOB), ctx)
     .collapsible(false)
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -2770,7 +2796,7 @@ fn edit_step(
                     None => {
                         ui.weak("探测:命令轮询");
                         if ui
-                            .small_button("⏲ 模式")
+                            .small_button(format!("{} 模式", crate::ui::icons::ICON_TIMER))
                             .on_hover_text(
                                 "切换探测方式：命令 / tcp 可连 / http 2xx\n\
                                  （部署后验证服务可达，http/tcp 从发版机直连）",

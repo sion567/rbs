@@ -260,7 +260,7 @@ impl Engine {
                             Some(check) => {
                                 match crate::env_detect::run_version_check_for_tool(&check, &tool) {
                                     Some(line) => Ok((
-                                        format!("[自检] {name_for_check} {line} ✓（version_check）"),
+                                        format!("[自检] {name_for_check} {line} ✔（version_check）"),
                                         Some(line),
                                     )),
                                     None => Err(format!(
@@ -272,7 +272,7 @@ impl Engine {
                             }
                             None if tool.command.trim().is_empty() => Ok((
                                 format!(
-                                    "[自检] {name_for_check} ✓（未配置 command / version_check，仅 env 注入）"
+                                    "[自检] {name_for_check} ✔（未配置 command / version_check，仅 env 注入）"
                                 ),
                                 None,
                             )),
@@ -280,7 +280,7 @@ impl Engine {
                                 if crate::env_detect::probe_command_exists(&tool.command) {
                                     Ok((
                                         format!(
-                                            "[自检] {name_for_check} ✓（未配 version_check，已确认可执行存在）"
+                                            "[自检] {name_for_check} ✔（未配 version_check，已确认可执行存在）"
                                         ),
                                         None,
                                     ))
@@ -336,7 +336,7 @@ impl Engine {
                     let detected = tool.version.as_deref().unwrap_or("");
                     match crate::version::version_matches(req, detected) {
                         Ok(true) => {
-                            Ok(format!("[自检] {name} {detected} 满足 {req} ✓"))
+                            Ok(format!("[自检] {name} {detected} 满足 {req} ✔"))
                         }
                         Ok(false) => Err(format!(
                             "工具版本偏差: {name} 需要 {req}，自检现算 {detected}

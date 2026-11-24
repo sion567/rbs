@@ -58,7 +58,7 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
         ui.heading("项目");
         // 运行中禁用（统一"执行时所有输入禁用"；引擎正按路径读写工作区）
         if ui
-            .add_enabled(!main.run_active(), egui::Button::new("＋ 新建工程").small())
+            .add_enabled(!main.run_active(), egui::Button::new(crate::ui::labels::BTN_NEW_PROJECT).small())
             .clicked()
         {
             crate::ui::new_project::open_new(main);
@@ -156,8 +156,18 @@ fn render_category_node(
         .filter(|(c, _, _)| c == &chain)
         .map(|(_, i, t)| format!(" ▶ {i}/{t}"));
     let header_text = match &run_prog {
-        Some(p) => format!("🗂 {}（{}）{p}", shown, node.total_projects()),
-        None => format!("🗂 {}（{}）", shown, node.total_projects()),
+        Some(p) => format!(
+            "{} {}（{}）{p}",
+            crate::ui::icons::ICON_FOLDER,
+            shown,
+            node.total_projects()
+        ),
+        None => format!(
+            "{} {}（{}）",
+            crate::ui::icons::ICON_FOLDER,
+            shown,
+            node.total_projects()
+        ),
     };
     let body = egui::CollapsingHeader::new(header_text)
         .icon(crate::ui::chevron_icon)
@@ -291,7 +301,9 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                     _ => None,
                 })
                 .collect();
-            // Git 仓库 / 本地目录模式的项目头标记（⎇ = git 仓库），
+            // Git 仓库 / 本地目录模式的项目头标记（Git = git 仓库）。
+            // 徽标不用 ⎇（U+2387）：整条字体链（msyh/egui 内置）都无字形，
+            // 会渲染成空白——与 ⛁/✓ 同一批豆腐字符（见 load_cjk_font 注释）。
             // 悬停显示代码目录与配置目录——两套目录分离时一眼可辨。
             // 是否仓库读缓存（reload 时 stat 一次）：渲染路径 stat 在
             // 网络盘/死路径上会卡住整个 UI（validation 缓存同款教训）
@@ -301,7 +313,7 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                 .copied()
                 .unwrap_or(false);
             let name_shown = crate::ui::truncate_label(&entry.project.name, 14);
-            let badge = if is_git { " ⎇" } else { "" };
+            let badge = if is_git { " Git" } else { "" };
             // 当前分支（reload 时缓存，git 项目才显示该行）
             let branch_line = main
                 .git_branches
@@ -312,7 +324,7 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
             let hover = format!(
                 "{}{}{branch_line}\n配置目录：{}\n代码目录：{}",
                 if is_git {
-                    "⎇ Git 仓库"
+                    "Git 仓库"
                 } else {
                     "本地目录"
                 },
@@ -447,7 +459,7 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                         }
                         ui.separator();
                         if ui
-                            .add_enabled(!main.run_active(), egui::Button::new("＋ 新建流程"))
+                            .add_enabled(!main.run_active(), egui::Button::new(crate::ui::labels::BTN_NEW_JOB))
                             .on_hover_text("在本分组下新建流程（可复制当前流程步骤）")
                             .clicked()
                         {
@@ -527,7 +539,10 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                 ui.close();
             }
             // 归类层管理：移入"项目"分类（分类目录 + category 字段）/ 移出
-            if ui.button("🗂 移入项目…").clicked() {
+            if ui
+                .button(format!("{} 移入项目…", crate::ui::icons::ICON_FOLDER))
+                .clicked()
+            {
                 main.tree_move_buf = main.projects[pi]
                     .project
                     .category
@@ -536,7 +551,10 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                 main.tree_move = Some(TreeMoveTarget::IntoProject(pi));
                 ui.close();
             }
-            if main.projects[pi].project.category.is_some() && ui.button("🗂 移出项目").clicked()
+            if main.projects[pi].project.category.is_some()
+                && ui
+                    .button(format!("{} 移出项目", crate::ui::icons::ICON_FOLDER))
+                    .clicked()
             {
                 move_project_category(main, pi, None);
                 ui.close();
@@ -550,7 +568,7 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                 main.tree_rename = Some(TreeRenameTarget::Project(pi));
                 ui.close();
             }
-            if ui.button("🗑 删除").clicked() {
+            if ui.button(crate::ui::labels::BTN_DELETE).clicked() {
                 main.tree_delete = Some(TreeDeleteTarget::Project(pi));
                 ui.close();
             }
@@ -671,7 +689,7 @@ fn job_row(main: &mut MainState, ui: &mut egui::Ui, pi: usize, ji: usize, layer:
             main.tree_rename = Some(TreeRenameTarget::Job(pi, ji));
             ui.close();
         }
-        if ui.button("🗑 删除").clicked() {
+        if ui.button(crate::ui::labels::BTN_DELETE).clicked() {
             main.tree_delete = Some(TreeDeleteTarget::Job(pi, ji));
             ui.close();
         }
@@ -891,7 +909,12 @@ fn category_window(ctx: &egui::Context, main: &mut MainState) {
 
     let is_move_in = matches!(target, TreeMoveTarget::IntoProject(..));
     let (title, label, confirm_label) = if is_move_in {
-        ("🗂 移入项目", "项目路径（归类层）:", "移入")
+        (
+            // 📁 一次性使用写字面量即可（icons.rs 规则 #3，扫描测试兜底）
+            "📁 移入项目",
+            "项目路径（归类层）:",
+            "移入",
+        )
     } else {
         ("✏ 重命名项目", "新项目名:", "重命名")
     };

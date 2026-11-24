@@ -2,7 +2,9 @@
 
 pub mod console;
 pub mod first_run;
+pub mod icons;
 pub mod job_editor;
+pub mod labels;
 pub mod new_project;
 pub mod project_tree;
 pub mod settings;

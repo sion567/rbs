@@ -274,6 +274,11 @@ pub fn project_config_dir(root: &Path, category: Option<&str>, name: &str) -> Pa
 /// 生成 project.yaml + 起始 build.yaml（Git clone 完成后 / 本地目录模式创建时调用）。
 /// 返回项目配置目录；category（"/" 分隔的层级路径，深度不限）决定目录为
 /// projects/<a>/<b>/<工程>/，净化后的链原样写入 category 字段；None/空 = 平铺。
+///
+/// 同名工程已有配置（换 git 地址后重新克隆 / 本地目录重建）时只更新 local_path，
+/// 变量组 / 项目目标 / 工具覆盖 / 流程列表全部保留——它们是用户调过的东西，
+/// 直接用新默认覆盖会无声清空（真实踩坑：重建后变量组全没了）；起始 build.yaml
+/// 同理只在不存在时写入。旧 project.yaml 解析失败则报错退出，不覆盖销毁。
 pub fn create_project_entry_in(
     category: Option<&str>,
     name: &str,
@@ -282,19 +287,32 @@ pub fn create_project_entry_in(
     let dir = project_config_dir(&projects_dir(), category, name);
     std::fs::create_dir_all(&dir)?;
 
-    let project = Project {
-        name: name.to_string(),
-        description: None,
-        category: category_field(category),
-        local_path: local_path.to_string_lossy().to_string(),
-        variables: BTreeMap::new(),
-        tools: BTreeMap::new(),
-        jobs: vec!["build".to_string()],
-        targets: crate::config::local_targets_map(),
-        tools_require: BTreeMap::new(),
-        groups: Vec::new(),
+    let project_file = dir.join("project.yaml");
+    let project = if project_file.exists() {
+        let mut existing: Project = crate::storage::files::load_yaml(&project_file)
+            .with_context(|| {
+                format!(
+                    "同名工程已有配置但无法解析: {}——先修复或手动删除后再新建",
+                    project_file.display()
+                )
+            })?;
+        existing.local_path = local_path.to_string_lossy().to_string();
+        existing
+    } else {
+        Project {
+            name: name.to_string(),
+            description: None,
+            category: category_field(category),
+            local_path: local_path.to_string_lossy().to_string(),
+            variables: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            jobs: vec!["build".to_string()],
+            targets: crate::config::local_targets_map(),
+            tools_require: BTreeMap::new(),
+            groups: Vec::new(),
+        }
     };
-    crate::storage::files::save_yaml(&dir.join("project.yaml"), &project)?;
+    crate::storage::files::save_yaml(&project_file, &project)?;
 
     // git 仓库目录（克隆完成 / 本地选择的现成仓库）→ 起步流程自带
     // 「查看版本 + 拉取最新」两条，每次运行天然用最新代码；纯本地目录 → 单条示例
@@ -335,7 +353,12 @@ pub fn create_project_entry_in(
         group: None,
         schedule: None,
     };
-    crate::storage::files::save_yaml(&job_file_path(&dir, "build"), &job)?;
+    // 起始 build.yaml 只在不存在时写入：重建同名工程时用户多半已改过该流程，
+    // 模板覆盖会无声丢掉（与上面 project.yaml 的保留原则一致）
+    let build_file = job_file_path(&dir, "build");
+    if !build_file.exists() {
+        crate::storage::files::save_yaml(&build_file, &job)?;
+    }
     Ok(dir)
 }
 
@@ -1407,6 +1430,49 @@ mod tests {
             t.tools.get("putty").map(|p| p.command.as_str()) == Some("D:/tools/putty/pscp.exe"),
             "手动 putty 条目应保留: {:?}",
             t.tools.get("putty")
+        );
+
+        // ── 同名重建（换 git 地址重新克隆 / 本地目录重建）：只更新 local_path，
+        // 变量组 / 用户改过的 build 流程不被起始模板覆盖（真实踩坑：重建后变量组全没）──
+        let mut demo_proj: Project =
+            crate::storage::files::load_yaml(&dir.join("project.yaml")).unwrap();
+        demo_proj.variables.insert(
+            "prod".to_string(),
+            EnvironmentVariables {
+                vars: [("DEPLOY_DIR".to_string(), "/opt/demo".to_string())].into(),
+            },
+        );
+        crate::storage::files::save_yaml(&dir.join("project.yaml"), &demo_proj).unwrap();
+        let mut user_build: Job =
+            crate::storage::files::load_yaml(&job_file_path(&dir, "build")).unwrap();
+        user_build.steps.push(Step {
+            name: Some("用户加的步骤".to_string()),
+            command: "echo 用户改过".to_string(),
+            ..Default::default()
+        });
+        let user_step_count = user_build.steps.len();
+        crate::storage::files::save_yaml(&job_file_path(&dir, "build"), &user_build).unwrap();
+
+        let new_code = tmp.join("newcode");
+        std::fs::create_dir_all(&new_code).unwrap();
+        let rdir = create_project_entry_in(None, "demo", &new_code).unwrap();
+        assert_eq!(rdir, dir, "同名同归类 → 同一配置目录");
+        let p2: Project = crate::storage::files::load_yaml(&dir.join("project.yaml")).unwrap();
+        assert_eq!(
+            p2.local_path,
+            new_code.to_string_lossy(),
+            "落点跟随新目录"
+        );
+        assert!(
+            p2.variables.contains_key("prod"),
+            "重建不得清空变量组: {:?}",
+            p2.variables
+        );
+        let build2: Job = crate::storage::files::load_yaml(&job_file_path(&dir, "build")).unwrap();
+        assert_eq!(
+            build2.steps.len(),
+            user_step_count,
+            "用户改过的 build 流程不被起始模板覆盖"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

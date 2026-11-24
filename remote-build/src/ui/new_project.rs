@@ -109,7 +109,7 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
         crate::ui::modal_backdrop(ctx, "mask_new_project");
     }
 
-    crate::ui::centered_window(egui::Window::new("＋ 新建工程"), ctx)
+    crate::ui::centered_window(egui::Window::new(crate::ui::labels::BTN_NEW_PROJECT), ctx)
         .collapsible(false)
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -331,10 +331,10 @@ fn local_form(ui: &mut egui::Ui, main: &mut MainState) {
                         .desired_width(crate::ui::input::LONG)
                         .hint_text("D:\\workspace\\my-project"),
                 );
-                if ui.button("📂 浏览…").clicked() {
+                if ui.button(crate::ui::labels::BTN_BROWSE).clicked() {
                     // 起点 = 输入框当前路径（所有浏览按钮统一约定）
                     if let Some(dir) =
-                        crate::ui::pick_folder(&main.new_project.local_dir, "选择项目本地目录")
+                        crate::ui::pick_folder(&main.new_project.local_dir, crate::ui::labels::TITLE_PICK_PROJECT_DIR)
                     {
                         main.new_project.local_dir = dir.to_string_lossy().to_string();
                         // 目录末节直接作为项目名（覆盖旧值）

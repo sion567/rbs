@@ -62,7 +62,7 @@ pub struct ToolEditorState {
     pub verify: Option<(bool, String)>,
     /// 后台验证线程回传（工具名, 结果）——名随结果走，切换选中后仍能归位
     pub verify_rx: Option<std::sync::mpsc::Receiver<(String, Option<String>)>>,
-    /// 本会话内每个工具的最近验证结果（列表 ✓/✗ 标记；会话态不落盘）
+    /// 本会话内每个工具的最近验证结果（列表 ✔/❌ 标记；会话态不落盘）
     pub verify_results: std::collections::HashMap<String, (bool, String)>,
     /// 通知凭据缓冲（进全局 tab 时读一次凭据管理器，编辑即写回）：
     /// None = 未加载（首次进 tab / 离开 tab 后重置）
@@ -241,9 +241,9 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
                 SettingsTab::History => 3,
             };
             let section_tabs = vec![
-                "🔧 工具管理".to_string(),
+                crate::ui::labels::BTN_TOOL_MANAGER.to_string(),
                 "⚙ 全局配置".to_string(),
-                "⏰ 定时".to_string(),
+                crate::ui::labels::BTN_SCHEDULE.to_string(),
                 "🕘 运行历史".to_string(),
             ];
             if let Some(i) = tab_row(ui, &section_tabs, tab_idx, &[true, true, true, true]) {
@@ -406,11 +406,18 @@ fn tool_editor(ui: &mut egui::Ui, main: &mut MainState) {
                         for name in &names {
                             let sel =
                                 main.tool_editor.selected.as_deref() == Some(name.as_str());
-                            // 「最近验证」标记：本会话验证过的工具带 ✓/✗（运行期引擎自检的
-                            // 手动对应物；悬停看验证输出详情）
+                            // 「最近验证」标记：本会话验证过的工具带 ✔/❌（运行期引擎自检的
+                            // 手动对应物；悬停看验证输出详情）。
+                            // 不用 ✓/✗：U+2713/U+2717 整条字体链（msyh/egui 内置）都无
+                            // 字形，会渲染成空白（⛁/⎇ 同批豆腐字符，见 load_cjk_font）
                             let mut text = name.clone();
                             if let Some((ok, _)) = main.tool_editor.verify_results.get(name) {
-                                text.push_str(if *ok { " ✓" } else { " ✗" });
+                                text.push(' ');
+                                text.push(if *ok {
+                                    crate::ui::icons::ICON_OK
+                                } else {
+                                    crate::ui::icons::ICON_FAIL
+                                });
                             }
                             // 长工具名截断 + 悬停看全（左列收窄后防折行把行高撑乱）
                             let shown = crate::ui::truncate_label(&text, 18);
@@ -455,7 +462,7 @@ fn tool_editor(ui: &mut egui::Ui, main: &mut MainState) {
         // 避免此后 selected/unsaved 落地成幻影状态（表单闪空 + 假未保存标记）
         let project_scope_ok = scope == ToolScope::Global || main.selected_project.is_some();
         if ui
-            .add_enabled(project_scope_ok, egui::Button::new("＋ 添加"))
+            .add_enabled(project_scope_ok, egui::Button::new(crate::ui::labels::BTN_ADD))
             .on_disabled_hover_text("项目作用域需要先在左侧选择项目")
             .clicked()
         {
@@ -512,12 +519,12 @@ fn tool_editor(ui: &mut egui::Ui, main: &mut MainState) {
                 }
             });
 
-        if ui.button("🗑 删除").clicked() {
+        if ui.button(crate::ui::labels::BTN_DELETE).clicked() {
             if let Some(name) = main.tool_editor.selected.take() {
                 if let Some(map) = scope_map_mut(main) {
                     map.remove(&name);
                 }
-                // 会话验证标记跟随条目：留着会让同名重建看到陈旧的 ✓/✗
+                // 会话验证标记跟随条目：留着会让同名重建看到陈旧的 ✔/❌
                 main.tool_editor.verify_results.remove(&name);
                 main.tool_editor.unsaved = true;
             }
@@ -528,14 +535,14 @@ fn tool_editor(ui: &mut egui::Ui, main: &mut MainState) {
 
         let save_label = match scope {
             ToolScope::Global => "💾 保存 tools.yaml",
-            ToolScope::Project => "💾 保存 project.yaml",
+            ToolScope::Project => crate::ui::labels::BTN_SAVE_PROJECT_YAML,
         };
         // 运行中禁改盘（引擎正按路径读写 project.yaml / tools.yaml）：
         // 工具栏入口已禁用，这里兜住 watch 自动重跑在窗口开着时启动运行的情况
         if ui
             .add_enabled(!main.run_active(), egui::Button::new(save_label))
             .on_hover_text(if main.run_active() {
-                "有流程运行中，暂停保存"
+                crate::ui::labels::HINT_RUN_PAUSE_SAVE
             } else {
                 "保存工具配置"
             })
@@ -567,7 +574,7 @@ fn tool_editor(ui: &mut egui::Ui, main: &mut MainState) {
             }
         }
         if main.tool_editor.unsaved {
-            ui.colored_label(Color32::from_rgb(230, 180, 80), "（有未保存修改）");
+            ui.colored_label(Color32::from_rgb(230, 180, 80), crate::ui::labels::HINT_UNSAVED);
         }
     });
 
@@ -857,7 +864,7 @@ fn putty_section(ui: &mut egui::Ui, global: &mut crate::models::GlobalConfig) {
                 ui.weak("（未设置，自动探测）");
             }
         }
-        if ui.button("📂 浏览…").clicked() {
+        if ui.button(crate::ui::labels::BTN_BROWSE).clicked() {
             // 起点 = 输入框当前路径（所有浏览按钮统一约定）
             let starting = global.putty.custom_path.clone().unwrap_or_default();
             if let Some(dir) = crate::ui::pick_folder(
@@ -1550,7 +1557,7 @@ fn history_section(ui: &mut egui::Ui, main: &mut MainState) {
                         ui.label(format!("{}/{}", r.project, r.job));
                         ui.label(r.target.clone().unwrap_or_else(|| "—".into()));
                         ui.weak(match r.trigger.as_str() {
-                            "schedule" => "⏰ 定时",
+                            "schedule" => crate::ui::labels::BTN_SCHEDULE,
                             "watch" => "👀 监听",
                             "cli" => "终端",
                             _ => "手动",

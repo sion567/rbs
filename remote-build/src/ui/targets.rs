@@ -293,7 +293,7 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("＋ 添加").clicked() {
+        if ui.button(crate::ui::labels::BTN_ADD).clicked() {
             let mut n = 1;
             let mut name = format!("new-target-{n}");
             while scope_map_ref(main).map(|m| m.contains_key(&name)).unwrap_or(false) {
@@ -324,7 +324,7 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
             load_buffers(main, &name);
             main.target_editor.unsaved = true;
         }
-        if ui.button("🗑 删除").clicked() {
+        if ui.button(crate::ui::labels::BTN_DELETE).clicked() {
             if let Some(name) = main.target_editor.selected.take() {
                 // local 是每个项目自带的本机目标（流程 target: local 依赖它）：
                 // 误删后 UI 无法重建（添加只出 SSH/K8s），直接拒绝
@@ -395,9 +395,9 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
         // 运行中禁改盘（引擎正按路径读写 project.yaml）：工具栏入口已禁用，
         // 这里兜住 watch 自动重跑在窗口开着时启动运行的情况（同 💾 保存守卫）
         if ui
-            .add_enabled(!main.run_active(), egui::Button::new("💾 保存 project.yaml"))
+            .add_enabled(!main.run_active(), egui::Button::new(crate::ui::labels::BTN_SAVE_PROJECT_YAML))
             .on_hover_text(if main.run_active() {
-                "有流程运行中，暂停保存"
+                crate::ui::labels::HINT_RUN_PAUSE_SAVE
             } else {
                 "保存当前项目的目标配置"
             })
@@ -422,7 +422,7 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
             }
         }
         if main.target_editor.unsaved {
-            ui.colored_label(Color32::from_rgb(230, 180, 80), "（有未保存修改）");
+            ui.colored_label(Color32::from_rgb(230, 180, 80), crate::ui::labels::HINT_UNSAVED);
         }
     });
 
