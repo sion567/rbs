@@ -1526,10 +1526,24 @@ fn delete_project(main: &mut MainState, pi: usize) {
         return;
     };
     let (dir, name) = (entry.dir.clone(), entry.project.name.clone());
+    let job_files: Vec<std::path::PathBuf> = entry.jobs.iter().map(|je| je.path.clone()).collect();
+    let failed = remove_project_config(&dir, &job_files);
+    if !failed.is_empty() {
+        main.status_msg = Some(format!("删除失败: {}", failed.join("；")));
+        return;
+    }
+    main.reload();
+    main.status_msg = Some(format!("项目「{name}」配置已删除 🗑（目录及其余文件保留）"));
+}
+
+/// 删配置文件并清理空目录，返回删除失败的文件列表（空 = 全部成功）。
+/// 流程 yaml 删完后 jobs/ 通常已空，一并移除；项目目录仅在删空后才移除——
+/// 里面若还有其余文件（旧布局根目录混放时代的代码、构建产物）则整体保留。
+fn remove_project_config(dir: &std::path::Path, job_files: &[std::path::PathBuf]) -> Vec<String> {
     let mut files: Vec<std::path::PathBuf> = vec![dir.join("project.yaml")];
-    files.extend(entry.jobs.iter().map(|je| je.path.clone()));
+    files.extend(job_files.iter().cloned());
     // save_yaml 原子写中途崩溃会留下 *.tmp（tmp 名带进程号），一并清理
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for p in rd.flatten().map(|e| e.path()) {
             if p.file_name()
                 .map(|n| n.to_string_lossy().ends_with(".tmp"))
@@ -1548,17 +1562,17 @@ fn delete_project(main: &mut MainState, pi: usize) {
         }
     }
     if !failed.is_empty() {
-        main.status_msg = Some(format!("删除失败: {}", failed.join("；")));
-        return;
+        return failed;
     }
-    let empty = std::fs::read_dir(&dir)
+    // remove_dir 只删空目录：jobs/ 里若还有残留（用户自己的杂项）则原样保留
+    let _ = std::fs::remove_dir(dir.join("jobs"));
+    let empty = std::fs::read_dir(dir)
         .map(|mut it| it.next().is_none())
         .unwrap_or(false);
     if empty {
-        let _ = std::fs::remove_dir(&dir);
+        let _ = std::fs::remove_dir(dir);
     }
-    main.reload();
-    main.status_msg = Some(format!("项目「{name}」配置已删除 🗑（目录及其余文件保留）"));
+    failed
 }
 
 fn delete_job(main: &mut MainState, pi: usize, ji: usize) {
@@ -2213,5 +2227,40 @@ mod tests {
         // 不存在的链 → 空流水线
         assert!(build_category_pipeline(&projects, "不存在", None).is_empty());
         let _ = &mut projects;
+    }
+
+    /// 删除项目后的目录清理：纯配置项目（project.yaml + jobs/*.yaml）删完后
+    /// jobs/ 与项目目录应一并移除（回归：此前只删文件，空 jobs/ 挡住了空目录
+    /// 判断，项目和 jobs 文件夹永远残留）；目录里有其余文件时整体保留
+    #[test]
+    fn remove_project_config_cleans_empty_dirs() {
+        let tmp = std::env::temp_dir().join(format!("rbs_del_proj_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // ── 纯配置项目：配置删完 → jobs/ 与项目目录一起消失 ──
+        let dir = tmp.join("demo");
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::write(dir.join("project.yaml"), "name: demo\n").unwrap();
+        std::fs::write(dir.join("jobs").join("build.yaml"), "name: build\n").unwrap();
+
+        let failed = remove_project_config(&dir, &[dir.join("jobs").join("build.yaml")]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(!dir.exists(), "jobs/ 已空，项目目录应一并移除");
+
+        // ── 旧布局混放：目录里还有其余文件 → 目录与其余文件保留 ──
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::write(dir.join("project.yaml"), "name: demo\n").unwrap();
+        std::fs::write(dir.join("jobs").join("build.yaml"), "name: build\n").unwrap();
+        std::fs::write(dir.join("keep.txt"), "不是配置的文件别动").unwrap();
+
+        let failed = remove_project_config(&dir, &[dir.join("jobs").join("build.yaml")]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(dir.exists(), "目录里有其余文件时应保留");
+        assert!(dir.join("keep.txt").exists(), "其余文件应原样保留");
+        assert!(
+            !dir.join("jobs").exists(),
+            "空 jobs/ 应被清掉，不再挡住空目录判断"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

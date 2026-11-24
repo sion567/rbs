@@ -216,7 +216,7 @@ fn load_project_dir(dir: &Path, errors: &mut Vec<String>) -> Option<ProjectEntry
     if !project_file.exists() {
         return None;
     }
-    let project = match load_yaml::<Project>(&project_file) {
+    let mut project = match load_yaml::<Project>(&project_file) {
         Ok(p) => p,
         Err(e) => {
             errors.push(format!(
@@ -226,6 +226,8 @@ fn load_project_dir(dir: &Path, errors: &mut Vec<String>) -> Option<ProjectEntry
             return None;
         }
     };
+    // 跨机器路径自适应：拷贝来的配置 local_path 可能还指着创建机器的用户目录
+    project.local_path = crate::config::remap_local_path(&project.local_path);
 
     // 流程文件：jobs/ 子目录（现布局）优先，根目录 *.yaml 兼容旧布局
     //（项目配置与代码分离后，旧项目根目录的流程 yaml 继续可用，编辑仍原位保存）。
@@ -302,6 +304,37 @@ mod tests {
             on_failure: FailureAction::Stop,
             ..Default::default()
         }
+    }
+
+    /// 跨机器路径自适应：拷贝来的 project.yaml 里 local_path 指着创建机器的
+    /// 用户目录，加载时应重映射到本机 workspace（validate 才不会误报目录不存在）
+    #[test]
+    fn load_project_dir_remaps_foreign_local_path() {
+        let tmp = std::env::temp_dir().join(format!("rbs_remap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        save_yaml(
+            &dir.join("project.yaml"),
+            &Project {
+                name: "demo".to_string(),
+                local_path: r"C:\Users\nobody-xyz\.remote-build\workspace\city-update-manage-web"
+                    .to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut errors = Vec::new();
+        let entry = load_project_dir(&dir, &mut errors).expect("工程应能加载");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            entry.project.local_path,
+            crate::config::workspace_dir()
+                .join("city-update-manage-web")
+                .to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// 双布局发现：jobs/ 子目录（现布局）与根目录 *.yaml（旧布局）都能被发现；

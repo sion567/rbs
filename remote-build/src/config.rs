@@ -49,6 +49,44 @@ pub fn default_clone_target(name: &str) -> PathBuf {
     workspace_dir().join(name)
 }
 
+/// 跨机器路径自适应：配置是纯 YAML 文件，拷给别人（或换机器）时 local_path
+/// 里的用户目录还是创建机器的（如 C:\Users\张三\.remote-build\workspace\demo），
+/// 本机不存在就会报「目录不存在」。这里把它重映射到本机 workspace_dir()，
+/// 顺手展开 `~/` 前缀；路径本机就有效（或不含 workspace 标记）则原样返回。
+pub fn remap_local_path(local_path: &str) -> String {
+    let s = local_path.trim();
+    if s.is_empty() {
+        return local_path.to_string();
+    }
+    // `~/…` 可移植写法 → 展开为当前用户主目录
+    if let Some(rest) = s.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with(['/', '\\']) {
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            return home
+                .join(rest.trim_start_matches(['/', '\\']))
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    // 本机已存在的路径不动（原机器上幂等；REMOTE_BUILD_HOME 重定向等自定义布局零影响）
+    if Path::new(s).exists() {
+        return local_path.to_string();
+    }
+    // 指向「任意用户/.remote-build/workspace」的旧绝对路径 → 换成当前机器的工作区
+    const MARK: &str = "/.remote-build/workspace";
+    let norm = s.replace('\\', "/");
+    if let Some(pos) = norm.to_ascii_lowercase().find(MARK) {
+        let tail = norm[pos + MARK.len()..].trim_start_matches('/');
+        let remapped = if tail.is_empty() {
+            workspace_dir()
+        } else {
+            workspace_dir().join(tail.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        return remapped.to_string_lossy().into_owned();
+    }
+    local_path.to_string()
+}
+
 /// 创建目录骨架（§7.1 首次启动第一步）
 pub fn ensure_layout() -> std::io::Result<()> {
     std::fs::create_dir_all(projects_dir())?;
@@ -1458,5 +1496,38 @@ mod tests {
             Path::new("R/a/b_c/x"),
             "段内非法字符净化（不破坏 / 分隔结构）"
         );
+    }
+
+    /// remap_local_path：配置拷到别的机器后 local_path 还指着创建机器的用户目录，
+    /// 应重映射到本机 workspace；~ 展开、大小写/分隔符变体、普通路径不动各有行为
+    #[test]
+    fn remap_local_path_relocates_foreign_workspace() {
+        // 拷贝来的绝对路径（用户名特意选不存在的，路径本机必然没有）
+        let foreign = r"C:\Users\nobody-xyz\.remote-build\workspace\city-update-manage-web";
+        assert_eq!(
+            remap_local_path(foreign),
+            workspace_dir()
+                .join("city-update-manage-web")
+                .to_string_lossy()
+        );
+        // 正斜杠 + 大小写变体同样识别
+        assert_eq!(
+            remap_local_path("D:/data/.Remote-Build/Workspace/demo"),
+            workspace_dir().join("demo").to_string_lossy()
+        );
+        // 指向 workspace 根本身（无尾段）→ 本机 workspace 根，不带尾随分隔符
+        assert_eq!(
+            remap_local_path("C:/Users/nobody-xyz/.remote-build/workspace"),
+            workspace_dir().to_string_lossy()
+        );
+        // `~/` 可移植写法 → 当前用户主目录
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            remap_local_path("~/ws/demo"),
+            home.join("ws/demo").to_string_lossy()
+        );
+        // 普通路径（无 workspace 标记）原样返回；空串原样
+        assert_eq!(remap_local_path(r"D:\ws\demo"), r"D:\ws\demo");
+        assert_eq!(remap_local_path(""), "");
     }
 }
