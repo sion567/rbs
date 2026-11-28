@@ -31,8 +31,11 @@ pub struct StepPreview {
     pub command: String,
     /// 解析后的本地工作目录
     pub working_dir: PathBuf,
-    /// upload 步骤：解析后的 (本地路径, 远端路径, 本地是否存在)
+    /// upload 步骤：解析后的 (本地路径, 远端路径, 本地是否存在)。
+    /// download 映射复用本字段承载（方向由 is_download 区分）
     pub uploads: Vec<(String, String, bool)>,
+    /// download 步骤标记：uploads 里的条目方向为 远端 → 本地（渲染 ↓ 箭头）
+    pub is_download: bool,
     /// pack 步骤：解析后的 (源, 目标 zip)
     pub pack: Option<(String, String)>,
     /// step outputs：捕获声明（键, 正则）
@@ -106,6 +109,7 @@ pub fn preview_job(input: &RunInput) -> Vec<StepPreview> {
             command: String::new(),
             working_dir: resolve_step_working_dir(step, &job_wd, &ctx),
             uploads: Vec::new(),
+            is_download: false,
             pack: None,
             outputs: step.outputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             notify: step.notify.clone(),
@@ -266,6 +270,7 @@ pub fn preview_job(input: &RunInput) -> Vec<StepPreview> {
                     .push("upload 需要 SSH 目标，当前目标不支持上传".to_string());
             }
             StepType::Download if remote => {
+                p.is_download = true;
                 match super::steps::parse_upload_mappings(&command) {
                     Ok(mappings) => {
                         for (remote_part, local_part) in mappings {

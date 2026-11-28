@@ -86,42 +86,39 @@ impl RemoteTransport for LocalTransport {
     }
 }
 
-/// 把子进程 stdout/stderr 双任务转发到 log（§5.6「双 task 并发读」）
+/// 把子进程 stdout/stderr 双任务转发到 log（§5.6「双 task 并发读」）。
+/// 经 LineBuffer 按行切分（与 russh 同一实现）：跨块多字节安全 +
+/// 单行长度上限（无换行的超长输出不再无界吃内存）
 pub(super) fn pipe_child_output(child: &mut tokio::process::Child, log: &LogHandle) {
     if let Some(stdout) = child.stdout.take() {
         let log = log.clone();
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stdout);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = super::decode_console_bytes(&buf);
-                        log.line(Stream::Stdout, line.trim_end_matches(['\r', '\n']));
-                    }
-                }
-            }
-        });
+        tokio::spawn(async move { pipe_stream(stdout, Stream::Stdout, log).await });
     }
     if let Some(stderr) = child.stderr.take() {
         let log = log.clone();
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = super::decode_console_bytes(&buf);
-                        log.line(Stream::Stderr, line.trim_end_matches(['\r', '\n']));
-                    }
-                }
-            }
-        });
+        tokio::spawn(async move { pipe_stream(stderr, Stream::Stderr, log).await });
     }
+}
+
+async fn pipe_stream<S: tokio::io::AsyncRead + Unpin>(
+    stream: S,
+    kind: Stream,
+    log: LogHandle,
+) {
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut lines = super::LineBuffer::default();
+    loop {
+        match reader.fill_buf().await {
+            Ok([]) => break, // EOF
+            Ok(chunk) => {
+                let n = chunk.len();
+                lines.pump(chunk, |line| log.line(kind, line));
+                reader.consume(n);
+            }
+            Err(_) => break,
+        }
+    }
+    lines.flush(|line| log.line(kind, line));
 }
 
 /// 等待子进程退出；取消信号到达时终止整棵进程树（§12.2 select! 模型）。

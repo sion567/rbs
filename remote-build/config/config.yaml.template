@@ -12,7 +12,7 @@ notify:
   on_success: false         # 作业成功时推送
   mattermost: { enabled: false }   # webhook URL 存 Windows 凭据管理器（键 notify:mattermost）
   dingtalk: { enabled: false }     # token/加签 secret 存凭据管理器
-  email:                     # SMTP；密码存凭据管理器（键 notify:smtp）
+  email:                     # SMTP；密码存凭据管理器（键 notify:smtp-password）
     enabled: false
     smtp_host: ''
     smtp_port: 1

@@ -283,6 +283,15 @@ impl RemoteTransport for PuttyTransport {
             anyhow::bail!("上传源不存在: {}", local.display());
         }
         warn_risky_remote_path(remote, log);
+        if local.is_dir() {
+            // 语义差异提示：pscp -r 在远端目录已存在时嵌套为 <远端>/<目录名>/…，
+            // russh 是"内容合并"（切传输会改变远端布局）；批量传目录请先 pack
+            log.line(
+                super::Stream::Stderr,
+                "⚠ pscp -r 目录上传：远端目录已存在时会嵌套为 <远端>/<目录名>/…（russh 为内容合并）\
+                 ，大量小文件建议先 pack 成单文件再传",
+            );
+        }
         let (dest, mut args) = Self::build_ssh_args(target)?;
         args.push("-r".to_string()); // 递归
         args.push("-p".to_string()); // 保持权限
@@ -308,14 +317,32 @@ impl RemoteTransport for PuttyTransport {
         warn_risky_remote_path(remote, log);
         let (dest, mut args) = Self::build_ssh_args(target)?;
         args.push(format!("{}:{}", dest, remote));
-        args.push(local.to_string_lossy().to_string());
+        // 与 russh download 对齐：先写 .tmp 再改名——中途失败/取消不留残缺文件
+        // 在最终路径冒充完整产物（该路径被别的步骤 creates 引用会被误判"已存在"）
+        let tmp = local.with_extension("rbs-download.tmp");
+        args.push(tmp.to_string_lossy().to_string());
 
         let mut cmd = self.new_remote_cmd(&self.pscp, &args);
-        let status = self.run_to_completion(&mut cmd, log, cancel).await?;
-        if !status.success {
-            anyhow::bail!("pscp download failed with code {}", status.code);
+        match self.run_to_completion(&mut cmd, log, cancel).await {
+            Ok(status) if status.success => {
+                std::fs::rename(&tmp, local).with_context(|| {
+                    format!(
+                        "下载完成但改名失败（{} → {}）",
+                        tmp.display(),
+                        local.display()
+                    )
+                })?;
+                Ok(())
+            }
+            Ok(status) => {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("pscp download failed with code {}", status.code);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     async fn remote_sha256_batch(

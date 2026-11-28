@@ -24,7 +24,7 @@ remote-build run <项目名> <流程名> [--yes]       # 无头执行（--yes �
 remote-build run-group <项目名> <组名> [--yes] [--from <流程名>]
                                                 # 组运行：组内流程串行·失败即停（--from 从指定流程续跑）
 remote-build preview <项目名> <流程名>           # 干跑预览：解析后的命令 / 上传清单 / 将跳过的步骤
-remote-build regen-example                       # 重新生成示范工程（projects/example 五本合集）
+remote-build regen-example                       # 重新生成示范工程（projects/example 七本合集）
 ```
 
 ## 步骤类型（step_type）

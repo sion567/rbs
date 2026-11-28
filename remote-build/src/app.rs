@@ -23,8 +23,10 @@ pub struct RemoteBuildApp {
 }
 
 pub enum Page {
-    FirstRun(ui::first_run::FirstRunPage),
-    Main(MainState),
+    FirstRun(Box<ui::first_run::FirstRunPage>),
+    /// 两个变体都装箱：MainState 约 3KB、FirstRunPage 约 288 字节，
+    /// 枚举本体保持指针大小
+    Main(Box<MainState>),
 }
 
 impl RemoteBuildApp {
@@ -43,13 +45,13 @@ impl RemoteBuildApp {
             load_cjk_font(&cc.egui_ctx);
         }
         if crate::config::is_first_run() {
-            let page = Page::FirstRun(ui::first_run::FirstRunPage::new());
+            let page = Page::FirstRun(Box::new(ui::first_run::FirstRunPage::new()));
             Self { runtime, page }
         } else {
             let main = MainState::new(runtime.clone());
             Self {
                 runtime,
-                page: Page::Main(main),
+                page: Page::Main(Box::new(main)),
             }
         }
     }
@@ -74,7 +76,7 @@ impl eframe::App for RemoteBuildApp {
                     if let Some(report) = page.report.clone() {
                         match crate::config::first_run_generate(&report) {
                             Ok(()) => {
-                                self.page = Page::Main(MainState::new(self.runtime.clone()));
+                                self.page = Page::Main(Box::new(MainState::new(self.runtime.clone())));
                             }
                             Err(e) => {
                                 // one-shot：失败即复位 confirmed——否则看门狗强制
@@ -254,6 +256,8 @@ pub struct MainState {
     pub schedule_last_runs: Option<Vec<crate::storage::HistoryRow>>,
     /// 运行历史列表缓存（设置页懒加载，None = 需要重读；sqlite 关闭时恒为空）
     pub history_rows: Option<Vec<crate::storage::HistoryRow>>,
+    /// 「🗑 清空历史」两段确认的待确认态（第一次点击进入，离开设置页复位）
+    pub history_clear_armed: bool,
     /// 本次运行各步骤耗时（ms）：StepEnd 事件收集，步骤卡片渲染耗时条
     pub run_step_durations: Vec<Option<u64>>,
     /// 本次运行各步骤重试次数：StepRetryWait 事件收集
@@ -264,9 +268,10 @@ pub struct MainState {
     pub last_category_failure: Option<CategoryResume>,
     /// 组运行的通知标签（JobEnd toast 显示「项目/组·名」而非最后一个流程名）
     pub run_group_label: Option<String>,
-    /// 组运行实时进度（树上分组头显示 ▶ N/总数）：(组名, 当前第几个 1 起, 总数)。
-    /// GroupJobBegin 推进 / 流程级 JobEnd 清除；单流程运行不设置
-    pub group_run_progress: Option<(String, usize, usize)>,
+    /// 组运行实时进度（树上分组头显示 ▶ N/总数）：(项目名, 组名, 当前第几个 1 起, 总数)。
+    /// 带项目名：同名分组跨工程只亮正在跑的那个（A 工程「发布」运行中，
+    /// B 工程的「发布」分组头不亮）。GroupJobBegin 推进 / 流程级 JobEnd 清除
+    pub group_run_progress: Option<(String, String, usize, usize)>,
     /// 跨工程项目运行实时进度（树上分类头显示 ▶ N/总数）：(归类链, 当前第几个, 总数)。
     /// 与 group_run_progress 互斥：run_category 有值 = 当前运行是项目级
     pub category_run_progress: Option<(String, usize, usize)>,
@@ -455,6 +460,7 @@ impl MainState {
             schedule_dirty: false,
             schedule_last_runs: None,
             history_rows: None,
+            history_clear_armed: false,
             run_step_durations: Vec::new(),
             run_step_retries: Vec::new(),
             last_group_failure: None,
@@ -806,6 +812,10 @@ impl MainState {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!running, egui::Button::new("⚙ 设置")).clicked() {
                         self.show_settings = !self.show_settings;
+                        if !self.show_settings {
+                            // 离开设置页复位两段确认态（清空历史）
+                            self.history_clear_armed = false;
+                        }
                     }
                     if ui.add_enabled(!running, egui::Button::new("🎯 目标")).clicked() {
                         self.target_editor.open = !self.target_editor.open;
@@ -1101,7 +1111,7 @@ impl MainState {
         let stale = self.schedule_cache.iter().any(|e| {
             e.enabled
                 && e.next
-                    .map_or(false, |t| now.timestamp() - t.timestamp() > crate::scheduler::MISSED_GRACE_SECS)
+                    .is_some_and(|t| now.timestamp() - t.timestamp() > crate::scheduler::MISSED_GRACE_SECS)
         });
         if due.is_empty() && !stale {
             return;
@@ -1442,7 +1452,8 @@ impl MainState {
                     if let Some(chain) = self.run_category.clone() {
                         self.category_run_progress = Some((chain, index + 1, *total));
                     } else {
-                        self.group_run_progress = Some((group.clone(), index + 1, *total));
+                        self.group_run_progress =
+                            Some((project.clone(), group.clone(), index + 1, *total));
                     }
                     if let Some(pi) = self
                         .projects
@@ -1604,7 +1615,8 @@ impl MainState {
                     ),
                     Ok(false) => self.console.push_line(
                         format!(
-                            "⚠ 工具版本偏差: {name} 需要 {req}，探测快照 {detected}                             （预览不发进程；运行时以自动自检现算值为准并拦截）"
+                            "⚠ 工具版本偏差: {name} 需要 {req}，探测快照 {detected}\
+                             （预览不发进程；运行时以自动自检现算值为准并拦截）"
                         ),
                         Role::Fail,
                     ),
@@ -1645,9 +1657,11 @@ impl MainState {
                     );
                 }
                 for (l, r, exists) in &p.uploads {
+                    // download 映射复用 uploads 字段承载，箭头按步骤类型区分方向
+                    let arrow = if p.is_download { "↓" } else { "↑" };
                     self.console.push_line(
                         format!(
-                            "    ↑ {l} -> {r}{}",
+                            "    {arrow} {l} -> {r}{}",
                             if *exists {
                                 ""
                             } else {

@@ -19,6 +19,10 @@ pub enum SourceKind {
     Local,
 }
 
+/// 克隆任务的完成载荷：(工程名, 所属项目, 代码目录)——分类/目录随任务带走，
+/// 回收时不再读表单（克隆期间弹窗可能被重开、输入已重置）
+pub type CloneOutcome = Result<(String, String, String), String>;
+
 #[derive(Default)]
 pub struct NewProjectState {
     pub open: bool,
@@ -42,9 +46,9 @@ pub struct NewProjectState {
     /// 避免克隆期间重开弹窗（open_new 重置状态）把分类弄丢
     pub category: String,
 
-    // 克隆任务（后台线程）：Ok((工程名, 所属项目))
+    // 克隆任务（后台线程）：Ok((工程名, 所属项目, 代码目录))
     pub progress: Option<Arc<Mutex<String>>>,
-    pub result_rx: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
+    pub result_rx: Option<std::sync::mpsc::Receiver<CloneOutcome>>,
     pub message: Option<(bool, String)>,
 }
 
@@ -63,27 +67,28 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
     // 回收后台克隆结果
     if let Some(rx) = &main.new_project.result_rx {
         match rx.try_recv() {
-            Ok(Ok((name, category))) => {
+            Ok(Ok((name, category, target))) => {
                 main.new_project.result_rx = None;
                 main.new_project.progress = None;
                 main.new_project.message = None;
                 // 克隆成功 → 生成项目配置（与端到端测试走同一 complete_clone 路径）。
                 // 此前缺这一步：discover 只认有 project.yaml 的目录，
                 // 克隆完成的项目一直不会出现在项目树里
-                let target = main.new_project.git_target.trim().to_string();
                 let cat = category.trim().to_string();
                 let cat_opt = if cat.is_empty() {
                     None
                 } else {
                     Some(cat.as_str())
                 };
-                if let Err(e) = complete_clone(cat_opt, &name, &target) {
+                main.reload();
+                if let Err(e) = complete_clone(cat_opt, &name, target.trim()) {
+                    // 失败文案不能被成功文案覆盖（此前同帧后者恒执行，配置生成失败对用户不可见）
                     main.status_msg =
                         Some(format!("工程「{name}」克隆成功，但配置生成失败 ❌ {e:#}"));
+                } else {
+                    main.select_project_by_name(&name);
+                    main.status_msg = Some(format!("工程「{name}」创建成功 ✅"));
                 }
-                main.reload();
-                main.select_project_by_name(&name);
-                main.status_msg = Some(format!("工程「{name}」创建成功 ✅"));
                 main.new_project.open = false;
             }
             Ok(Err(e)) => {
@@ -185,7 +190,7 @@ pub fn show(ctx: &egui::Context, main: &mut MainState) {
                     SourceKind::Git => "⬇ Clone",
                     SourceKind::Local => "创建项目",
                 };
-                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                if ui.add_enabled(!busy && !main.run_active(), egui::Button::new(label)).clicked() {
                     // 校验失败留在弹窗看错误；任务提交成功即关闭弹窗
                     if start(main) {
                         main.new_project.open = false;
@@ -391,6 +396,13 @@ fn start(main: &mut MainState) -> bool {
 }
 
 fn start_local(main: &mut MainState, name: String) -> bool {
+    // 与全应用"运行中禁改盘"约定一致（create_job / 保存按钮同款兜底）：
+    // 引擎正按路径读写时，不并发创建工程
+    if main.run_active() {
+        main.new_project.message =
+            Some((false, "有流程运行中，请先停止再创建工程".to_string()));
+        return false;
+    }
     let dir = main.new_project.local_dir.trim().to_string();
     if dir.is_empty() || !Path::new(&dir).exists() {
         main.new_project.message = Some((false, format!("本地目录不存在: {dir}")));
@@ -419,6 +431,12 @@ fn start_local(main: &mut MainState, name: String) -> bool {
 
 /// 校验并派发后台克隆。返回 false 表示校验未过。
 fn start_clone(main: &mut MainState, name: String) -> bool {
+    // 与 start_local 同款运行中守卫：克隆落盘不应与运行中的引擎并发
+    if main.run_active() {
+        main.new_project.message =
+            Some((false, "有流程运行中，请先停止再克隆工程".to_string()));
+        return false;
+    }
     let url = main.new_project.git_url.trim().to_string();
     if url.is_empty() {
         main.new_project.message = Some((false, "请填写仓库地址".to_string()));
@@ -462,12 +480,13 @@ fn start_clone(main: &mut MainState, name: String) -> bool {
     main.new_project.progress = Some(progress.clone());
     main.new_project.message = None;
 
-    // 分类随任务带走：克隆期间弹窗可能被重开（open_new 重置输入），
-    // 完成回收时读 main.new_project.category 会拿到新弹窗的值
+    // 分类/目标目录随任务带走：克隆期间弹窗可能被重开（open_new 重置输入），
+    // 完成回收时读 main.new_project.category / git_target 会拿到新弹窗的值
+    //（target 曾漏带——重开后读到空路径，克隆成功但配置生成失败）
     let category = main.new_project.category.trim().to_string();
     std::thread::spawn(move || {
         let res = run_clone(&git_cmd, &full_url, &target, &branch, progress, &password);
-        let _ = tx.send(res.map(|_| (name, category)));
+        let _ = tx.send(res.map(|_| (name, category, target)));
     });
     true
 }
@@ -664,13 +683,19 @@ fn build_url_with_creds(url: &str, user: &str, password: &str) -> String {
 /// 最小 percent-encode（RFC 3986 unreserved 之外全部转义），避免密码里
 /// 的 @ / : 等字符破坏 URL 结构
 fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            // 手写两字节 hex：此前每字节一次 format! 分配
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xF) as usize] as char);
+            }
         }
     }
     out

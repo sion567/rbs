@@ -4,8 +4,7 @@
 //! ~/.remote-build/
 //! ├── config.yaml      全局设置
 //! ├── tools.yaml       工具链（首次探测生成）
-//! ├── targets.yaml     SSH / k8s 目标
-//! ├── projects/        构建配置仓库（用户 git clone 到这里）
+//! ├── projects/        构建配置仓库（目标随项目走，定义在各 project.yaml）
 //! └── logs/            运行日志
 
 use crate::env_detect::DetectionReport;
@@ -100,9 +99,10 @@ pub fn is_first_run() -> bool {
 }
 
 pub fn default_global() -> GlobalConfig {
-    let mut g = GlobalConfig::default();
-    g.projects_root = projects_dir().to_string_lossy().to_string();
-    g
+    GlobalConfig {
+        projects_root: projects_dir().to_string_lossy().to_string(),
+        ..Default::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +393,6 @@ pub fn job_file_path(project_dir: &Path, job_name: &str) -> PathBuf {
         .join(format!("{}.yaml", sanitize_filename(job_name)))
 }
 
-/// 新流程的起始步骤模板
 /// 新流程的起始步骤模板
 pub fn starter_steps() -> Vec<Step> {
     vec![Step {

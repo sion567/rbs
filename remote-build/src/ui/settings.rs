@@ -949,7 +949,10 @@ fn global_section(
             ui.end_row();
             ui.label("保留运行历史:");
             if ui
-                .checkbox(&mut global.save_history, "存 SQLite（~/.remote-build/data/history.db）")
+                .checkbox(
+                    &mut global.save_history,
+                    format!("存 SQLite（{}）", history_db_display()),
+                )
                 .changed()
                 && crate::config::save_global(global).is_err()
             {
@@ -1080,6 +1083,9 @@ fn notify_section(ui: &mut egui::Ui, main: &mut MainState) {
         ui.add_space(4.0);
         let bufs = main.tool_editor.notify_secrets.as_mut();
         let Some(bufs) = bufs else {
+            // 上游已保证 notify_secrets 先于本节初始化；此分支若可达，提前
+            // return 会跳过本帧末尾的 if changed { save_global }——用断言暴露
+            debug_assert!(false, "notify_secrets 应已初始化（不应出现凭据缓冲加载中）");
             ui.weak("（凭据缓冲加载中…）");
             return;
         };
@@ -1102,7 +1108,7 @@ fn notify_section(ui: &mut egui::Ui, main: &mut MainState) {
             }
             if ui.small_button("发送测试").clicked() {
                 let ctx = notify_test_ctx();
-                test_msg = Some(match crate::notify::send_mattermost(&notify.mattermost.clone(), &ctx) {
+                test_msg = Some(match crate::notify::send_mattermost(&notify.mattermost, &ctx) {
                     Ok(m) => format!("✅ Mattermost 测试通知{m}"),
                     Err(e) => format!("❌ Mattermost 发送失败: {e:#}"),
                 });
@@ -1142,7 +1148,7 @@ fn notify_section(ui: &mut egui::Ui, main: &mut MainState) {
             }
             if ui.small_button("发送测试").clicked() {
                 let ctx = notify_test_ctx();
-                test_msg = Some(match crate::notify::send_dingtalk(&notify.dingtalk.clone(), &ctx) {
+                test_msg = Some(match crate::notify::send_dingtalk(&notify.dingtalk, &ctx) {
                     Ok(m) => format!("✅ 钉钉测试通知{m}"),
                     Err(e) => format!("❌ 钉钉发送失败: {e:#}"),
                 });
@@ -1236,14 +1242,27 @@ fn notify_section(ui: &mut egui::Ui, main: &mut MainState) {
                 )
                 .on_hover_text("多个收件人用分号或逗号分隔");
             if resp.changed() {
+                // 输入中途不过滤空段（job_editor notify 行同款）：filter 空段会让
+                // 刚键入的分隔符在下一帧 join 重建时被吃掉，无法分隔多个地址
                 let to: Vec<String> = to_text
                     .split([',', ';', '，', '；'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(|s| s.trim().to_string())
                     .collect();
                 if to != notify.email.to {
                     notify.email.to = to;
+                    changed = true;
+                }
+            }
+            if resp.lost_focus() {
+                let cleaned: Vec<String> = notify
+                    .email
+                    .to
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .collect();
+                if cleaned != notify.email.to {
+                    notify.email.to = cleaned;
                     changed = true;
                 }
             }
@@ -1481,17 +1500,31 @@ fn history_section(ui: &mut egui::Ui, main: &mut MainState) {
         if ui.button("⟳ 刷新").clicked() {
             main.history_rows = None; // 清缓存 → 下方重新加载
         }
+        // 两段确认（与树删除/删除流程同款）：第一次点击进入待确认态，
+        // 离开设置页复位（app.rs 的 ⚙ 切换处）
+        let clear_label = if main.history_clear_armed {
+            "⚠ 再点一次确认清空"
+        } else {
+            "🗑 清空历史"
+        };
         if ui
-            .button("🗑 清空历史")
-            .on_hover_text("删除全部运行记录（日志文件不受影响）")
+            .button(clear_label)
+            .on_hover_text("删除全部运行记录（日志文件不受影响）；两段确认——第一次点击进入待确认")
             .clicked()
         {
-            #[cfg(feature = "sqlite")]
-            {
-                let _ = main.runtime.block_on(async {
-                    crate::storage::sqlite::clear_all().await
-                });
-                main.history_rows = None;
+            if !main.history_clear_armed {
+                main.history_clear_armed = true;
+                main.status_msg = Some("⚠ 再次点击「清空」确认删除全部运行记录".to_string());
+            } else {
+                main.history_clear_armed = false;
+                #[cfg(feature = "sqlite")]
+                {
+                    let _ = main.runtime.block_on(async {
+                        crate::storage::sqlite::clear_all().await
+                    });
+                    main.history_rows = None;
+                }
+                main.status_msg = Some("运行历史已清空".to_string());
             }
         }
         if let Some(n) = &main.history_rows {
@@ -1560,6 +1593,8 @@ fn history_section(ui: &mut egui::Ui, main: &mut MainState) {
                             "schedule" => crate::ui::labels::BTN_SCHEDULE,
                             "watch" => "👀 监听",
                             "cli" => "终端",
+                            "group" => "📌 组",
+                            "category" => "📁 项目",
                             _ => "手动",
                         });
                         let (icon, color) = match r.status.as_str() {

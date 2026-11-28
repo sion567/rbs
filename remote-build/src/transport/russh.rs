@@ -12,7 +12,7 @@
 //!
 //! 取消 = drop 连接（进程内实现，无子进程树，win_job 守护不适用）。
 
-use super::{Cancelled, ExitStatus, LogHandle, RemoteTransport, Stream};
+use super::{Cancelled, ExitStatus, LineBuffer, LogHandle, RemoteTransport, Stream};
 use crate::models::{AuthMethod, Target, TargetType};
 use crate::transport::putty::{
     escape_posix_single_quote, parse_server_info, parse_sha256sum_batch, ServerInfo, PROBE_CMD,
@@ -37,20 +37,19 @@ const KEEPALIVE_MAX: usize = 3;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 /// SFTP 传输块大小
 const CHUNK_SIZE: usize = 64 * 1024;
+/// 传输进度日志步长（16MB）：putty 路径有 pscp 的持续进度输出，
+/// russh 对大文件全静默会像"卡住了"——至少给行星级反馈
+const PROGRESS_EVERY_BYTES: u64 = 16 * 1024 * 1024;
+const MB: u64 = 1024 * 1024;
 /// 远端 sha256 批量探测超时（与 putty::remote_sha256_batch 对齐）
 const SHA256_TIMEOUT_SECS: u64 = 30;
 
+#[derive(Default)]
 pub struct RusshTransport;
 
 impl RusshTransport {
     pub fn new() -> Self {
         Self
-    }
-}
-
-impl Default for RusshTransport {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -104,6 +103,7 @@ fn hardened_client_config() -> Arc<russh::client::Config> {
 async fn connect_and_auth(
     target: &Target,
     transient_password: Option<&str>,
+    cancel: &mut broadcast::Receiver<()>,
 ) -> anyhow::Result<Connection> {
     let TargetType::Ssh { host, port, user, auth, host_key } = &target.target_type else {
         anyhow::bail!("russh 传输仅支持 SSH 目标，收到目标「{}」", target.name);
@@ -113,7 +113,7 @@ async fn connect_and_auth(
     let config = hardened_client_config();
     let handler = ClientHandler { expected: expected.clone(), seen: seen.clone() };
 
-    let handle = tokio::time::timeout(
+    let attempt = tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
         async {
             let mut h = russh::client::connect(config, (host.as_str(), *port), handler)
@@ -122,13 +122,19 @@ async fn connect_and_auth(
             authenticate(&mut h, target, user, auth, transient_password).await?;
             Ok::<_, anyhow::Error>(h)
         },
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "连接/认证超时（{CONNECT_TIMEOUT_SECS}s）——请检查网络 / 防火墙 / 主机地址: {host}:{port}"
-        )
-    })??;
+    );
+    let handle = tokio::select! {
+        res = attempt => {
+            let inner = res.map_err(|_| {
+                anyhow::anyhow!(
+                    "连接/认证超时（{CONNECT_TIMEOUT_SECS}s）——请检查网络 / 防火墙 / 主机地址: {host}:{port}"
+                )
+            })?;
+            inner?
+        }
+        // 取消在连接/认证阶段同样生效（此前要等 connect 结束才响应，最长 10s）
+        _ = cancel.recv() => return Err(anyhow::Error::new(Cancelled)),
+    };
     Ok(Connection { handle })
 }
 
@@ -212,11 +218,9 @@ async fn authenticate(
             }
             let key = russh::keys::load_secret_key(path, None)
                 .map_err(|e| anyhow::anyhow!("加载私钥失败（{path}）: {e}"))?;
-            // RSA 私钥按服务器支持的最高哈希签名（裸 ssh-rsa/SHA-1 已被现代服务端禁用）
-            let hash = match handle.best_supported_rsa_hash().await? {
-                Some(h) => h,
-                None => None,
-            };
+            // RSA 私钥按服务器支持的最高哈希签名（裸 ssh-rsa/SHA-1 已被现代服务端禁用）。
+            // best_supported_rsa_hash 返回嵌套 Option：外层 None = 服务器不支持 RSA 哈希协商
+            let hash = handle.best_supported_rsa_hash().await?.flatten();
             match handle
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await?
@@ -243,56 +247,23 @@ async fn authenticate(
 // 远端命令执行
 // ---------------------------------------------------------------------------
 
-/// exec 输出按行切分缓冲：按**字节**累积，遇 \n 才整体解码。
-/// SSH Data 块在任意字节边界切分——逐 chunk 解码时，跨块的多字节 UTF-8
-/// （中文日志）解码失败会落进 OEM 代码页兜底变成乱码且无法恢复；
-/// 0x0A 不会出现在 UTF-8 多字节序列内部，行边界解码无此问题
-/// （与 local.rs 的 read_until(b'\n') 同语义）。
-#[derive(Default)]
-struct LineBuffer {
-    pending: Vec<u8>,
-}
-
-impl LineBuffer {
-    /// 喂入原始字节；完整行（含尾部 \n）解码后交给 sink（行尾 \r\n 已修剪）
-    fn pump(&mut self, chunk: &[u8], mut sink: impl FnMut(String)) {
-        self.pending.extend_from_slice(chunk);
-        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=pos).collect();
-            sink(decode_line(&line));
-        }
-    }
-
-    /// 流结束后冲出未以 \n 结尾的残余行
-    fn flush(&mut self, mut sink: impl FnMut(String)) {
-        if !self.pending.is_empty() {
-            let rest = std::mem::take(&mut self.pending);
-            sink(decode_line(&rest));
-        }
-    }
-}
-
-fn decode_line(bytes: &[u8]) -> String {
-    super::decode_console_bytes(bytes)
-        .trim_end_matches(['\r', '\n'])
-        .to_string()
-}
-
-/// 单连接单命令执行。log = Some 逐行转发输出（exec 步骤）；None 只收集 stdout
-/// （sha256 批量探测等内部命令，输出不进控制台）。返回 (stdout 全文, 退出码)。
-/// stdout 全文仅在 log = None 时收集——exec 步骤的输出捕获走 LogHandle
+/// 单连接单命令执行。log = Some 逐行转发输出（exec 步骤）；None 只收集输出
+/// （sha256 批量探测等内部命令，输出不进控制台）。返回 (stdout 全文, 退出码, stderr 全文)。
+/// stdout/stderr 全文仅在 log = None 时收集——exec 步骤的输出捕获走 LogHandle
 /// 的独立捕获缓冲，此前无条件整流缓冲一个大 String 纯属白占内存。
+/// stderr 全文同口径收集：sha256sum 失败时附诊断（putty 路径有 stderr，对齐）
 async fn run_remote_command(
     handle: &mut Handle<ClientHandler>,
     command: &str,
     log: Option<&LogHandle>,
     cancel: &mut broadcast::Receiver<()>,
-) -> anyhow::Result<(String, i32)> {
+) -> anyhow::Result<(String, i32, String)> {
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, command).await?;
     let mut stdout_lines = LineBuffer::default();
     let mut stderr_lines = LineBuffer::default();
     let mut all_stdout = String::new();
+    let mut all_stderr = String::new();
     let mut exit_code: Option<u32> = None;
     loop {
         let msg = tokio::select! {
@@ -314,11 +285,16 @@ async fn run_remote_command(
                 });
             }
             Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
-                if let Some(l) = log {
-                    stderr_lines.pump(data.as_ref(), |line| {
+                let collect = log.is_none();
+                stderr_lines.pump(data.as_ref(), |line| {
+                    if let Some(l) = log {
                         l.line(Stream::Stderr, &line);
-                    });
-                }
+                    }
+                    if collect {
+                        all_stderr.push_str(&line);
+                        all_stderr.push('\n');
+                    }
+                });
             }
             Some(russh::ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
             Some(russh::ChannelMsg::Eof) => {}
@@ -340,13 +316,53 @@ async fn run_remote_command(
         if let Some(l) = log {
             l.line(Stream::Stderr, &line);
         }
+        if log.is_none() {
+            all_stderr.push_str(&line);
+            all_stderr.push('\n');
+        }
     });
-    Ok((all_stdout, exit_code.map(|c| c as i32).unwrap_or(-1)))
+    Ok((
+        all_stdout,
+        exit_code.map(|c| c as i32).unwrap_or(-1),
+        all_stderr,
+    ))
 }
 
 /// 内部命令用的取消信道：Sender 活在调用作用域内（否则 recv 立即 Closed 误触发取消）
 fn internal_cancel() -> (broadcast::Sender<()>, broadcast::Receiver<()>) {
     broadcast::channel(1)
+}
+
+/// 展开 russh SFTP 远端路径开头的 `~`。SFTP 协议不展开波浪号（OpenSSH sftp-server
+/// 按字面处理——`~/x` 会静默创建名为 `~` 的目录，数据落错位置且无任何报错；
+/// putty 的 pscp 经远端 shell 会正常展开，此处对齐两路径行为）。
+/// `~user` 形式不支持，明确报错指引。不带 `~` 的路径原样返回（零开销）
+async fn expand_remote_tilde(
+    handle: &mut Handle<ClientHandler>,
+    path: &str,
+    cancel: &mut broadcast::Receiver<()>,
+) -> anyhow::Result<String> {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('~') {
+        return Ok(path.to_string());
+    }
+    let rest = if trimmed == "~" {
+        ""
+    } else {
+        trimmed.strip_prefix("~/").ok_or_else(|| {
+            anyhow::anyhow!("远端路径不支持 ~user 形式: {path}——请写绝对路径或以 ~/ 开头")
+        })?
+    };
+    let (home, _code, _stderr) = run_remote_command(handle, "echo $HOME", None, cancel).await?;
+    let home = home.trim();
+    if home.is_empty() {
+        anyhow::bail!("无法解析远端 HOME（路径以 ~ 开头）: {path}——请改写绝对路径");
+    }
+    Ok(if rest.is_empty() {
+        home.to_string()
+    } else {
+        format!("{}/{}", home.trim_end_matches('/'), rest)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +410,7 @@ async fn upload_file(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
+    log: &LogHandle,
     cancel: &mut broadcast::Receiver<()>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = parent_dir(remote) {
@@ -406,6 +423,8 @@ async fn upload_file(
         .await
         .with_context(|| format!("远端打开写入失败: {remote}（路径无权限？）"))?;
     let mut buf = vec![0u8; CHUNK_SIZE];
+    let total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+    let (mut sent, mut last_report) = (0u64, 0u64);
     loop {
         // 本地磁盘读 64KB 同步执行（SSD 微秒级，不值得 spawn_blocking 拆碎片）
         let n = std::io::Read::read(&mut src, &mut buf)
@@ -416,6 +435,14 @@ async fn upload_file(
         tokio::select! {
             w = dst.write_all(&buf[..n]) => w?,
             _ = cancel.recv() => return Err(anyhow::Error::new(Cancelled)),
+        }
+        sent += n as u64;
+        if sent - last_report >= PROGRESS_EVERY_BYTES {
+            last_report = sent;
+            log.line(
+                Stream::Stdout,
+                format!("[upload] 进度 {} MB / {} MB", sent / MB, total / MB),
+            );
         }
     }
     dst.flush().await?;
@@ -434,9 +461,10 @@ fn upload_dir<'a>(
     sftp: &'a SftpSession,
     local: &'a Path,
     remote: String,
+    log: &'a LogHandle,
     cancel: &'a mut broadcast::Receiver<()>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-    upload_dir_inner(sftp, local, remote, cancel, 0)
+    upload_dir_inner(sftp, local, remote, log, cancel, 0)
 }
 
 const UPLOAD_DIR_MAX_DEPTH: usize = 64;
@@ -445,6 +473,7 @@ fn upload_dir_inner<'a>(
     sftp: &'a SftpSession,
     local: &'a Path,
     remote: String,
+    log: &'a LogHandle,
     cancel: &'a mut broadcast::Receiver<()>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
@@ -468,9 +497,13 @@ fn upload_dir_inner<'a>(
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_remote = format!("{}/{}", remote.trim_end_matches('/'), name);
             if ft.is_dir() {
-                upload_dir_inner(sftp, &child_local, child_remote, cancel, depth + 1).await?;
+                upload_dir_inner(sftp, &child_local, child_remote, log, cancel, depth + 1).await?;
             } else if ft.is_file() {
-                upload_file(sftp, &child_local, &child_remote, cancel).await?;
+                upload_file(sftp, &child_local, &child_remote, log, cancel).await?;
+            } else if ft.is_symlink() && child_local.is_file() {
+                // 指向文件的链接按内容上传（与 pack.rs 同语义，此前静默漏传）；
+                // 指向目录的链接不跟随（is_file 跟随链接判定为 false），防环
+                upload_file(sftp, &child_local, &child_remote, log, cancel).await?;
             }
         }
         Ok(())
@@ -488,11 +521,12 @@ impl RemoteTransport for RusshTransport {
         log: &LogHandle,
         cancel: &mut broadcast::Receiver<()>,
     ) -> anyhow::Result<ExitStatus> {
-        let mut conn = connect_and_auth(target, None).await?;
+        let mut conn = connect_and_auth(target, None, cancel).await?;
         // cd 组合共用（空命令报错 / ~ 展开语义），见 mod.rs
         let full_command = super::compose_remote_command(working_dir, command)?;
         // env 与 putty 行为对齐：不影响远端 shell（远端变量请写在命令里）
-        let (_, code) = run_remote_command(&mut conn.handle, &full_command, Some(log), cancel).await?;
+        let (_, code, _) =
+            run_remote_command(&mut conn.handle, &full_command, Some(log), cancel).await?;
         Ok(ExitStatus::from_code(code))
     }
 
@@ -501,19 +535,51 @@ impl RemoteTransport for RusshTransport {
         target: &Target,
         local: &Path,
         remote: &str,
-        _log: &LogHandle,
+        log: &LogHandle,
         cancel: &mut broadcast::Receiver<()>,
     ) -> anyhow::Result<()> {
         if !local.exists() {
             anyhow::bail!("上传源不存在: {}", local.display());
         }
-        let mut conn = connect_and_auth(target, None).await?;
+        let mut conn = connect_and_auth(target, None, cancel).await?;
+        // SFTP 不展开波浪号（putty 的 pscp 经远端 shell 会展开）——
+        // `~/x` 否则会静默创建名为 ~ 的目录，先展开对齐两路径行为
+        let remote = expand_remote_tilde(&mut conn.handle, remote, cancel).await?;
         let sftp = sftp_session(&mut conn.handle).await?;
         if local.is_dir() {
-            upload_dir(&sftp, local, remote.to_string(), cancel).await
+            upload_dir(&sftp, local, remote, log, cancel).await
         } else {
-            upload_file(&sftp, local, remote, cancel).await
+            upload_file(&sftp, local, &remote, log, cancel).await
         }
+    }
+
+    /// 批量上传：单连接单 SFTP 会话——N 个映射只付 1 次握手
+    ///（逐条 upload 的默认实现每条都完整连接，多 jar 场景是主要耗时）
+    async fn upload_many(
+        &self,
+        target: &Target,
+        items: &[(std::path::PathBuf, String)],
+        log: &LogHandle,
+        cancel: &mut broadcast::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = connect_and_auth(target, None, cancel).await?;
+        let sftp = sftp_session(&mut conn.handle).await?;
+        for (local, remote) in items {
+            let remote = expand_remote_tilde(&mut conn.handle, remote, cancel).await?;
+            log.line(
+                Stream::Stdout,
+                format!("[upload] {} -> {}", local.display(), remote),
+            );
+            if local.is_dir() {
+                upload_dir(&sftp, local, remote, log, cancel).await?;
+            } else {
+                upload_file(&sftp, local, &remote, log, cancel).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn download(
@@ -521,15 +587,16 @@ impl RemoteTransport for RusshTransport {
         target: &Target,
         remote: &str,
         local: &Path,
-        _log: &LogHandle,
+        log: &LogHandle,
         cancel: &mut broadcast::Receiver<()>,
     ) -> anyhow::Result<()> {
-        let mut conn = connect_and_auth(target, None).await?;
+        let mut conn = connect_and_auth(target, None, cancel).await?;
+        let remote = expand_remote_tilde(&mut conn.handle, remote, cancel).await?;
         let sftp = sftp_session(&mut conn.handle).await?;
         // 与 putty 路径一致：单文件下载（pscp 同样不支持裸目录；目录先 pack）。
         // 先写 .tmp 再改名：中途失败/取消不留残缺文件在目标路径冒充完整产物
         let mut src = sftp
-            .open(remote.to_string())
+            .open(remote.clone())
             .await
             .with_context(|| format!("远端打开失败: {remote}（文件不存在？目录请先 pack 成单文件）"))?;
         let tmp = local.with_extension("rbs-download.tmp");
@@ -537,6 +604,7 @@ impl RemoteTransport for RusshTransport {
             let mut dst = std::fs::File::create(&tmp)
                 .with_context(|| format!("创建本地文件失败: {}", tmp.display()))?;
             let mut buf = vec![0u8; CHUNK_SIZE];
+            let (mut received, mut last_report) = (0u64, 0u64);
             loop {
                 let n = tokio::select! {
                     r = src.read(&mut buf) => r?,
@@ -548,6 +616,14 @@ impl RemoteTransport for RusshTransport {
                 // 本地写盘同步执行（同 upload 的取舍）
                 std::io::Write::write_all(&mut dst, &buf[..n])
                     .with_context(|| format!("写入本地文件失败: {}", tmp.display()))?;
+                received += n as u64;
+                if received - last_report >= PROGRESS_EVERY_BYTES {
+                    last_report = received;
+                    log.line(
+                        Stream::Stdout,
+                        format!("[download] 已接收 {} MB", received / MB),
+                    );
+                }
             }
             std::io::Write::flush(&mut dst)?;
             Ok(())
@@ -577,13 +653,13 @@ impl RemoteTransport for RusshTransport {
         if remote_paths.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut conn = connect_and_auth(target, None).await?;
+        let (tx, mut rx) = internal_cancel();
+        let mut conn = connect_and_auth(target, None, &mut rx).await?;
         let joined = remote_paths
             .iter()
             .map(|p| format!("'{}'", escape_posix_single_quote(p)))
             .collect::<Vec<_>>()
             .join(" ");
-        let (tx, mut rx) = internal_cancel();
         let result = tokio::time::timeout(
             Duration::from_secs(SHA256_TIMEOUT_SECS),
             run_remote_command(&mut conn.handle, &format!("sha256sum {joined}"), None, &mut rx),
@@ -591,10 +667,16 @@ impl RemoteTransport for RusshTransport {
         .await
         .map_err(|_| anyhow::anyhow!("远端 sha256sum 超时（{SHA256_TIMEOUT_SECS}s）"))??;
         drop(tx);
-        let (stdout, code) = result;
+        let (stdout, code, stderr) = result;
         let map = parse_sha256sum_batch(&stdout);
         if map.is_empty() && code != 0 {
-            anyhow::bail!("远端 sha256sum 失败（退出码 {code}，无可解析输出）");
+            // stderr 诊断与 putty 路径对齐（此前只报退出码，丢失 "No such file" 等信息）
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("无可解析输出");
+            anyhow::bail!("远端 sha256sum 失败（退出码 {code}）: {detail}");
         }
         Ok(map)
     }
@@ -612,9 +694,11 @@ pub async fn probe_server_russh(
 ) -> Result<(ServerInfo, u128), String> {
     let started = std::time::Instant::now();
     let run = async {
-        let mut conn = connect_and_auth(target, transient_password).await.map_err(|e| e.to_string())?;
         let (tx, mut rx) = internal_cancel();
-        let (out, _code) = run_remote_command(&mut conn.handle, PROBE_CMD, None, &mut rx)
+        let mut conn = connect_and_auth(target, transient_password, &mut rx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (out, _code, _stderr) = run_remote_command(&mut conn.handle, PROBE_CMD, None, &mut rx)
             .await
             .map_err(|e| e.to_string())?;
         drop(tx);
@@ -739,7 +823,8 @@ mod tests {
         let t = Target { name: "l".into(), target_type: TargetType::Local, ..Default::default() };
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         // Connection 不必实现 Debug：match 取 Err，避免 unwrap_err 的 Debug 约束
-        let err = match rt.block_on(connect_and_auth(&t, None)) {
+        let (_tx, mut cancel) = tokio::sync::broadcast::channel(1);
+        let err = match rt.block_on(connect_and_auth(&t, None, &mut cancel)) {
             Err(e) => e,
             Ok(_) => panic!("非 SSH 目标应被拒绝"),
         };
@@ -772,9 +857,8 @@ mod tests {
         drop(log);
         let mut lines = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            match ev {
-                crate::models::LogEvent::Stdout { line, .. } => lines.push(line),
-                _ => {}
+            if let crate::models::LogEvent::Stdout { line, .. } = ev {
+                lines.push(line);
             }
         }
         assert_eq!(lines, vec!["构建输出 hello", "world"]);

@@ -120,7 +120,7 @@ fn detect_third_party() -> Vec<DetectedTool> {
             ("mysql", "mysql.exe", &["--version"][..]),
             ("mysqldump", "mysqldump.exe", &["--version"][..]),
         ] {
-            if let Some(t) = detect_from_dirs(&[dir.clone()], name, exe, args, "mysql", &source) {
+            if let Some(t) = detect_from_dirs(std::slice::from_ref(&dir), name, exe, args, "mysql", &source) {
                 out.push(t);
             }
         }
@@ -140,7 +140,7 @@ fn detect_third_party() -> Vec<DetectedTool> {
             ("pg_dump", "pg_dump.exe", &["--version"][..]),
             ("pg_restore", "pg_restore.exe", &["--version"][..]),
         ] {
-            if let Some(t) = detect_from_dirs(&[dir.clone()], name, exe, args, "PostgreSQL", &source)
+            if let Some(t) = detect_from_dirs(std::slice::from_ref(&dir), name, exe, args, "PostgreSQL", &source)
             {
                 out.push(t);
             }

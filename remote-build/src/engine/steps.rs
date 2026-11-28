@@ -136,7 +136,7 @@ pub(crate) async fn pack_step(
     Ok(transport::ExitStatus::from_code(0))
 }
 
-/// 解析 upload 命令：每行一条映射 `<本地路径> -> <远端路径>`（空行与 # 注释忽略）。
+/// 解析 upload/download 命令：每行一条映射 `<源路径> -> <目标路径>`（空行与 # 注释忽略）。
 /// 微服务多 jar 场景在一个步骤里写多条映射即可。
 pub(crate) fn parse_upload_mappings(command: &str) -> anyhow::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
@@ -146,7 +146,7 @@ pub(crate) fn parse_upload_mappings(command: &str) -> anyhow::Result<Vec<(String
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
         let Some((l, r)) = line.split_once("->") else {
-            anyhow::bail!("upload 映射格式应为: <本地路径> -> <远端路径>，实际行: {line}");
+            anyhow::bail!("映射格式应为: <源路径> -> <目标路径>，实际行: {line}");
         };
         let (l, r) = (l.trim(), r.trim());
         // 空映射行（UI 编辑器加行的 "-> " 占位）与空白行一样跳过
@@ -156,12 +156,12 @@ pub(crate) fn parse_upload_mappings(command: &str) -> anyhow::Result<Vec<(String
         // 只填了一侧 = 表单没写完：与其让传输层在深处报"路径无权限？"这类
         // 费解错误，不如在解析时就指到行
         if l.is_empty() || r.is_empty() {
-            anyhow::bail!("upload 映射缺少远端或本地路径: {line}（每行：<本地路径> -> <远端路径>）");
+            anyhow::bail!("映射缺少某一侧的路径: {line}（每行：<源路径> -> <目标路径>）");
         }
         out.push((l.to_string(), r.to_string()));
     }
     if out.is_empty() {
-        anyhow::bail!("upload 命令为空；每行一条映射：<本地路径> -> <远端路径>");
+        anyhow::bail!("命令为空；每行一条映射：<源路径> -> <目标路径>");
     }
     Ok(out)
 }
@@ -245,9 +245,9 @@ pub(crate) async fn upload_step(
         }
     }
 
-    let mut uploaded_any = false;
     // (远端路径, 本地哈希)：传完的文件留给批量校验
     let mut uploaded: Vec<(String, String)> = Vec::new();
+    let mut to_upload: Vec<(std::path::PathBuf, String)> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         log.line(
             transport::Stream::Stdout,
@@ -271,22 +271,22 @@ pub(crate) async fn upload_step(
                 );
                 continue;
             }
-            transport
-                .upload(target, &it.local, &it.remote, log, cancel_rx)
-                .await?;
-            uploaded_any = true;
+            to_upload.push((it.local.clone(), it.remote.clone()));
             uploaded.push((it.remote.clone(), local_hash.clone()));
         } else {
-            transport
-                .upload(target, &it.local, &it.remote, log, cancel_rx)
-                .await?;
-            uploaded_any = true;
+            to_upload.push((it.local.clone(), it.remote.clone()));
             log.line(
                 transport::Stream::Stderr,
                 "[verify] 目录上传跳过校验（建议先用 pack 打成单文件再上传）",
             );
         }
     }
+    // 单连接批量传（russh 覆写为一次握手；putty 走默认逐条 plink，行为不变）。
+    // 此前每条映射一次完整连接，多 jar 场景 N+2 次握手是主要耗时
+    transport
+        .upload_many(target, &to_upload, log, cancel_rx)
+        .await?;
+    let uploaded_any = !to_upload.is_empty();
 
     // 传输后批量完整性校验（一次往返）；查询失败 = 步骤失败（按重试配置重传）
     if !uploaded.is_empty() {

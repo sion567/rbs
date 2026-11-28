@@ -1,7 +1,7 @@
 //! 中间步骤编辑器（设计文档 §9.1 Job Editor）。
 
 use crate::app::MainState;
-use crate::models::{FailureAction, Job, JobSchedule, Step, StepType, Tool};
+use crate::models::{FailureAction, Job, JobSchedule, Step, StepType};
 use crate::ui::status::{self, StepVisualState};
 use eframe::egui;
 use egui::Color32;
@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 /// 项目级编辑缓冲（变量表 / 工具版本要求）：跨帧保存正在输入的文本。
 /// 直接绑 HashMap 键编辑会让行序随迭代乱跳、键名逐键变形——一律
+/// 定时预览值：下次触发时刻（None = 未来不再触发）或解析错误文案
+pub type SchedulePreview = Result<Option<chrono::DateTime<chrono::Local>>, String>;
+
 /// 「缓冲输入 → changed 时收集动作 → 渲染后统一校验应用」
 #[derive(Default)]
 pub struct ProjectEditBufs {
@@ -24,6 +27,9 @@ pub struct ProjectEditBufs {
     /// 工具版本要求：新条目的工具名 / 版本表达式
     pub tr_new_name: String,
     pub tr_new_expr: String,
+    /// 定时预览缓存：(cron 原文, 解析结果)。编辑行每帧渲染——同一表达式
+    /// 不重复 parse + 迭代下次触发；串变了才重算
+    pub schedule_preview: Option<(String, SchedulePreview)>,
 }
 
 /// 组名变化（改名/删除）后清掉该组的全部输入缓冲，避免残留旧名键
@@ -35,14 +41,17 @@ fn bufs_cleanup_group(bufs: &mut ProjectEditBufs, gname: &str) {
         bufs.var_del_armed = None;
     }
 }
-/// 步骤「工具」下拉的菜单数据：项目级 / 全局分组 + 合并解析表
+/// 步骤「工具」下拉的菜单数据：项目级 / 全局分组 + 合并解析表。
+/// merged 只存 工具名 → command（悬停与未映射徽标仅消费 command）——
+/// 此前每帧深 clone 整个工具表（含每工具的 env BTreeMap）纯浪费；
+/// 也不能用借用视图：菜单要活过整帧，与 main 后续的可变操作全部冲突
 pub struct ToolMenu {
     /// 当前项目 project.yaml tools 的键（含对全局的覆盖），已排序
     pub project: Vec<String>,
     /// 全局 tools.yaml 的键（排除已被项目覆盖的），已排序
     pub global: Vec<String>,
-    /// 合并后的解析表（项目覆盖全局），用于徽标与悬停显示实际地址
-    pub merged: std::collections::BTreeMap<String, Tool>,
+    /// 合并后的解析表（项目覆盖全局）：工具名 → command
+    pub merged: std::collections::BTreeMap<String, String>,
 }
 
 impl ToolMenu {
@@ -60,10 +69,19 @@ impl ToolMenu {
             .cloned()
             .collect();
         global.sort();
-        let mut merged = main.tools.clone();
+        let mut merged: std::collections::BTreeMap<String, String> = main
+            .tools
+            .iter()
+            .map(|(k, v)| (k.clone(), v.command.clone()))
+            .collect();
         if let Some(pi) = main.selected_project {
             if let Some(p) = main.projects.get(pi) {
-                merged.extend(p.project.tools.clone());
+                merged.extend(
+                    p.project
+                        .tools
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.command.clone())),
+                );
             }
         }
         Self { project, global, merged }
@@ -168,7 +186,9 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
         return;
     };
     if main.projects.get(pi).is_none() || main.projects[pi].jobs.get(ji).is_none() {
-        ui.vertical_centered(|ui| ui.label("流程不存在，请点 ⟳ 重新加载"));
+        // 空 jobs 的项目 reload 仍会落 selected_job = Some(0)，走的是本分支——
+        // 文案不能误导成"重新加载能解决"
+        ui.vertical_centered(|ui| ui.label("该项目下没有流程（右键项目 → ＋ 新建流程）"));
         return;
     }
 
@@ -539,15 +559,31 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
                             .desired_width(120.0)
                             .hint_text("0 3 * * *"),
                     );
-                    match crate::scheduler::parse_schedule(&s.cron) {
-                        Ok(spec) => match spec.next_after(chrono::Local::now()) {
-                            Some(t) => ui.weak(format!(
-                                "下次: {}（{}）",
-                                t.format("%m-%d %H:%M"),
-                                crate::scheduler::humanize(&s.cron)
-                            )),
-                            None => ui.weak("（该表达式未来不再触发）"),
-                        },
+                    // 预览按 cron 原文缓存：串没变就不重复 parse + 迭代。
+                    // 先把缓存值 clone 出来再回写，避免 match 的借用横跨写操作
+                    let cached = match main.project_edit.schedule_preview.as_ref() {
+                        Some((cron, res)) if cron == &s.cron => Some(res.clone()),
+                        _ => None,
+                    };
+                    let cached = match cached {
+                        Some(res) => res,
+                        None => {
+                            let res = match crate::scheduler::parse_schedule(&s.cron) {
+                                Ok(spec) => Ok(spec.next_after(chrono::Local::now())),
+                                Err(e) => Err(e),
+                            };
+                            main.project_edit.schedule_preview =
+                                Some((s.cron.clone(), res.clone()));
+                            res
+                        }
+                    };
+                    match cached {
+                        Ok(Some(t)) => ui.weak(format!(
+                            "下次: {}（{}）",
+                            t.format("%m-%d %H:%M"),
+                            crate::scheduler::humanize(&s.cron)
+                        )),
+                        Ok(None) => ui.weak("（该表达式未来不再触发）"),
                         Err(e) => ui.colored_label(
                             Color32::from_rgb(230, 120, 90),
                             format!("⚠ {e}"),
@@ -944,27 +980,28 @@ pub fn show(main: &mut MainState, ui: &mut egui::Ui) {
             if running {
                 ui.disable();
             }
+            // 循环不变量提出循环外算一次：本作业是否正在运行 +
+            // 最慢步骤耗时（时间线占比归一用）
+            let is_active_job = run_proj == project.name && run_job_name == job.name;
+            let max_ms = step_durations
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1);
             for si in 0..job.steps.len() {
-                // 光圈/耗时条只挂在「正在显示的作业 = 正在运行的作业」上
-                let is_active_job = run_proj == project.name && run_job_name == job.name;
                 let state = if is_active_job {
                     step_states.get(si).copied().unwrap_or_default()
                 } else {
                     StepVisualState::Idle
                 };
-                // 耗时时间线：(耗时 ms, 相对最慢步骤的占比, 重试次数)，由 show 统一算好
+                // 耗时时间线：(耗时 ms, 相对最慢步骤的占比, 重试次数)；max_ms 循环外统一算好
                 let timeline = if is_active_job {
                     step_durations.get(si).copied().flatten().map(|ms| {
-                        let max = step_durations
-                            .iter()
-                            .flatten()
-                            .copied()
-                            .max()
-                            .unwrap_or(ms)
-                            .max(1);
                         (
                             ms,
-                            (ms as f32 / max as f32).clamp(0.03, 1.0),
+                            (ms as f32 / max_ms as f32).clamp(0.03, 1.0),
                             step_retries.get(si).copied().unwrap_or(0),
                         )
                     })
@@ -1212,7 +1249,9 @@ fn create_job(main: &mut MainState) {
         description: None,
         target: None,
         environment: None,
-        timeout: Some(60),
+        // 作业级总闸不预设：起步流程编译/构建耗时不可预估，写死 60s 会把
+        // mvn 这类慢构建掐死（与 config.rs 起步模板同一踩坑教训）
+        timeout: None,
         confirm: None,
         preconditions: Vec::new(),
         handlers: Vec::new(),
@@ -1813,7 +1852,7 @@ fn help_tab_cmd(ui: &mut egui::Ui) {
             ui.add_space(2.0);
             for &line in body {
                 match line {
-                    CmdHelpLine::M(t) => help_mono(ui, *t),
+                    CmdHelpLine::M(t) => help_mono(ui, t),
                     CmdHelpLine::W(t) => {
                         ui.weak(*t);
                     }
@@ -1840,8 +1879,8 @@ enum VarMode {
 /// 已闭合的占位符不影响判定（`${{ a }} tail` → None，回到命令模式）。
 fn unclosed_var(before: &str) -> Option<VarMode> {
     let after = &before[before.rfind("${")? + 2..];
-    if after.starts_with('{') {
-        (!after[1..].contains("}}")).then_some(VarMode::Double)
+    if let Some(stripped) = after.strip_prefix('{') {
+        (!stripped.contains("}}")).then_some(VarMode::Double)
     } else {
         (!after.contains('}')).then_some(VarMode::Single)
     }
@@ -2437,12 +2476,28 @@ fn edit_step(
             ui.checkbox(&mut step.enabled, "");
             ui.label(format!("Step {}:", si + 1));
 
-            let name = step.name.get_or_insert_default();
-            ui.add(
-                egui::TextEdit::singleline(name)
-                    .desired_width(150.0)
-                    .hint_text("步骤名"),
-            );
+            // name 为 None 时用临时缓冲渲染（不写入 Some("")）——看过一眼的步骤
+            // 不再落盘 name: ''（与 targets.rs host_key 的空值口径一致）；
+            // 已有名字被清空且失焦 → 移除字段
+            let mut name_tmp = String::new();
+            let resp = {
+                let name = match step.name.as_mut() {
+                    Some(n) => n,
+                    None => &mut name_tmp,
+                };
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .desired_width(150.0)
+                        .hint_text("步骤名"),
+                )
+            };
+            if !name_tmp.is_empty() {
+                step.name = Some(std::mem::take(&mut name_tmp));
+            } else if resp.lost_focus()
+                && step.name.as_deref().map(str::is_empty).unwrap_or(false)
+            {
+                step.name = None;
+            }
 
             ui.separator();
             let old_type = step.step_type;
@@ -2576,7 +2631,7 @@ fn edit_step(
                     .to_string();
                 if !step.tool.is_empty() {
                     match tool_menu.merged.get(&step.tool) {
-                        Some(tool) => {
+                        Some(command) => {
                             let from_project =
                                 tool_menu.project.iter().any(|n| n == &step.tool);
                             hover.push_str(&format!(
@@ -2584,7 +2639,7 @@ fn edit_step(
                                 step.tool,
                                 if from_project { "项目级覆盖" } else { "全局" },
                                 if from_project { "（同名覆盖全局）" } else { "" },
-                                tool.command
+                                command
                             ));
                         }
                         None => hover.push_str(
@@ -3217,7 +3272,12 @@ fn edit_pack_mapping(ui: &mut egui::Ui, step: &mut Step) {
                  例：node_modules *.map",
             );
         if resp.changed() {
-            excludes = buf.split_whitespace().map(str::to_string).collect();
+            // 按空格切、中途不滤空段：split_whitespace 会把刚键入的尾随空格丢掉，
+            // 下一帧 join 重建后键入的分隔符被吞（与 notify 行同款问题）
+            excludes = buf.split(' ').map(|s| s.trim().to_string()).collect();
+        }
+        if resp.lost_focus() {
+            excludes.retain(|s| !s.trim().is_empty());
         }
     });
     let tail = excludes

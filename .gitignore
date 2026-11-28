@@ -1,5 +1,8 @@
 # 第三方样例工程（不提交）
 project-samples/
 
-# 本地留存的 PuTTY 二进制副本（内置套件以 remote-build/tools/putty/ 为准，已提交）
+# 本地留存的 PuTTY 二进制副本（程序不读取：putty 传输只认 ⚙ 自定义目录 / 系统 PATH / Program Files）
 putty/
+
+# ZCode 会话目录（计划 / 临时文件）
+.zcode/

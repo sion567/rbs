@@ -212,7 +212,12 @@ impl Engine {
                 .map(|t| t.contains("\"packageManager\""))
                 .unwrap_or(false)
         };
-        let corepack_ok = pinned_frontend && corepack_available();
+        // 探测含子进程轮询（最长 3s）：async 上下文里放 spawn_blocking，
+        // 不占 worker 线程（preview 的同步调用方不受影响；结果进程内缓存只付一次）
+        let corepack_ok = pinned_frontend
+            && tokio::task::spawn_blocking(corepack_available)
+                .await
+                .unwrap_or(false);
 
         // ── 工具自检（运行期自动验证，见 TODO「工具系统重设计」）─────────
         // 原则：步骤只声明「用哪个工具」，验证是引擎的职责，不是用户的配置项
@@ -258,7 +263,7 @@ impl Engine {
                         match tool.version_check.as_deref().map(str::trim).filter(|s| !s.is_empty())
                         {
                             Some(check) => {
-                                match crate::env_detect::run_version_check_for_tool(&check, &tool) {
+                                match crate::env_detect::run_version_check_for_tool(check, &tool) {
                                     Some(line) => Ok((
                                         format!("[自检] {name_for_check} {line} ✔（version_check）"),
                                         Some(line),
@@ -702,7 +707,8 @@ async fn run_single_step(
 
     // ── 有效目标（§3.3）：步骤级 target 覆盖流程级默认 ──
     // 混合流程的关键：下载/编译用 local，上传/发布用 prod，各步各选
-    let step_ctx: Result<(Option<Target>, Arc<dyn transport::RemoteTransport>, String), String> =
+    type StepCtx = Result<(Option<Target>, Arc<dyn transport::RemoteTransport>, String), String>;
+    let step_ctx: StepCtx =
         (|| {
             let eff_name = step.target.clone().or_else(|| input.job.target.clone());
             let eff_target = match eff_name.as_deref() {

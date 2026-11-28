@@ -66,7 +66,7 @@ pub fn pack(src: &Path, dst: &Path, excludes: &[String]) -> Result<(usize, u64)>
             normalized
         }
     };
-    let files = collect_files(&src, excludes)?;
+    let files = collect_files(&src, excludes, no_root)?;
     // 排除目标自身与 pack 的 .tmp：目标落在源目录里（`dist\. -> dist\app.tar.gz`
     // 是合法用法）时，上一轮运行留下的旧包在收集时已存在——不清掉就滚进新包，
     // 反复打包体积指数增长（真机实测 40G 的根源）。
@@ -217,11 +217,12 @@ fn entry_name_for(src: &Path, path: &Path, no_root: bool) -> Result<String> {
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// 收集待打包文件：目录递归 → 全部文件；通配 → 匹配的文件；应用排除规则
-fn collect_files(src: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
+/// 收集待打包文件：目录递归 → 全部文件；通配 → 匹配的文件；应用排除规则。
+/// no_root = 源以 `/.` 结尾（条目相对源自身），排除基准随条目名同一规则
+fn collect_files(src: &Path, excludes: &[String], no_root: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if src.is_dir() {
-        walk(src, src, excludes, &mut out, 0);
+        walk(src, src, excludes, &mut out, 0, no_root);
         if out.is_empty() {
             anyhow::bail!("目录为空: {}（或全部被 --exclude 排除）", src.display());
         }
@@ -236,7 +237,7 @@ fn collect_files(src: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
     let entries = glob::glob(&pattern)
         .with_context(|| format!("无效的通配模式: {pattern}"))?;
     for entry in entries.flatten() {
-        if entry.is_file() && !is_excluded(&entry, src, excludes) {
+        if entry.is_file() && !is_excluded(&entry, src, excludes, false) {
             out.push(entry);
         }
     }
@@ -247,13 +248,16 @@ fn collect_files(src: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
 }
 
 /// 排除判定：字面量 = 相对路径的任一分量或文件名相等（目录整棵排除）；
-/// 含通配符 = glob 匹配相对路径（/ 分隔）或文件名
-fn is_excluded(path: &Path, src_base: &Path, excludes: &[String]) -> bool {
+/// 含通配符 = glob 匹配相对路径（/ 分隔）或文件名。
+/// 相对基准与 entry_name_for 同一规则（no_root = 源目录本身，否则源父目录）——
+/// 基准不一致时 `sub/*` 这类相对通配在 no_root 模式匹配不到条目
+fn is_excluded(path: &Path, src_base: &Path, excludes: &[String], no_root: bool) -> bool {
     if excludes.is_empty() {
         return false;
     }
-    // 相对源父目录的路径（与 entry_name_for 同基准），统一 / 分隔
-    let base = if src_base.is_dir() {
+    let base = if no_root {
+        src_base
+    } else if src_base.is_dir() {
         src_base.parent().unwrap_or(src_base)
     } else {
         src_base
@@ -296,7 +300,14 @@ fn is_excluded(path: &Path, src_base: &Path, excludes: &[String]) -> bool {
 /// 递归深度上限：防 junction / 符号链接环把栈打爆（正常工程树远达不到此深度）
 const MAX_WALK_DEPTH: usize = 64;
 
-fn walk(dir: &Path, src_base: &Path, excludes: &[String], out: &mut Vec<PathBuf>, depth: usize) {
+fn walk(
+    dir: &Path,
+    src_base: &Path,
+    excludes: &[String],
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    no_root: bool,
+) {
     if depth > MAX_WALK_DEPTH {
         return;
     }
@@ -321,18 +332,18 @@ fn walk(dir: &Path, src_base: &Path, excludes: &[String], out: &mut Vec<PathBuf>
                 if pruned {
                     continue;
                 }
-                walk(&p, src_base, excludes, out, depth + 1);
+                walk(&p, src_base, excludes, out, depth + 1, no_root);
             }
             Ok(ft) if ft.is_symlink() => {
                 if p.is_dir() {
                     continue; // 目录链接（junction 环风险），跳过
                 }
-                if !is_excluded(&p, src_base, excludes) {
+                if !is_excluded(&p, src_base, excludes, no_root) {
                     out.push(p);
                 }
             }
             Ok(_) => {
-                if !is_excluded(&p, src_base, excludes) {
+                if !is_excluded(&p, src_base, excludes, no_root) {
                     out.push(p);
                 }
             }
@@ -517,6 +528,13 @@ mod tests {
             assert!(n.contains(&"sub/b.txt".to_string()), "{tag}: {n:?}");
             assert!(!n.iter().any(|e| e.starts_with("src/")), "{tag}: {n:?}");
         }
+
+        // no_root 模式排除基准 = 源目录本身：相对通配 sub/*.txt 对条目 sub/b.txt 生效
+        let dst = ws.join("out/rootless-excl.zip");
+        pack(&ws.join("src/."), &dst, &["sub/*.txt".to_string()]).unwrap();
+        let n = root_entries(&dst);
+        assert!(n.contains(&"a.txt".to_string()), "{n:?}");
+        assert!(!n.iter().any(|e| e.starts_with("sub/")), "{n:?}");
 
         // 对照：普通目录源仍带目录名根（现有语义不变）
         let dst = ws.join("out/rooted.zip");

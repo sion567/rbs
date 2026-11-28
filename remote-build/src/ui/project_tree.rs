@@ -374,12 +374,15 @@ fn render_project(main: &mut MainState, ui: &mut egui::Ui, pi: usize) {
                         .map(|(i, _)| i)
                         .collect();
                     // 组运行实时进度（GroupJobBegin 推进 / JobEnd 清除）：
-                    // 运行中的分组头显示 ▶ N/总数（1 起），一眼看到跑到第几个
+                    // 运行中的分组头显示 ▶ N/总数（1 起），一眼看到跑到第几个。
+                    // 进度键带项目名：同名分组跨工程只亮正在跑的那个
                     let run_prog = main
                         .group_run_progress
                         .as_ref()
-                        .filter(|(g, _, _)| g == gname)
-                        .map(|(_, i, t)| format!(" ▶ {i}/{t}"));
+                        .filter(|(p, g, _, _)| {
+                            *p == main.projects[pi].project.name && g == gname
+                        })
+                        .map(|(_, _, i, t)| format!(" ▶ {i}/{t}"));
                     // 长分组名截断显示（悬停看全名）：名字太长会把折叠头撑宽、
                     // 左栏随之变宽，右侧编辑器的可视宽度被挤坏；
                     // 运行中要给进度 ▶ N/t 腾位，截断预算收紧
@@ -1672,9 +1675,10 @@ fn rename_project(main: &mut MainState, pi: usize, new_name: &str) {
         return;
     }
     // 2. 各流程 yaml 的 project 字段同步新名
-    for (path, mut job) in job_files {
+    for (path, job) in &job_files {
+        let mut job = job.clone();
         job.project = new_name.clone();
-        if let Err(e) = crate::storage::files::save_yaml(&path, &job) {
+        if let Err(e) = crate::storage::files::save_yaml(path, &job) {
             main.status_msg = Some(format!("改名失败（{}）: {e}", path.display()));
             return;
         }
@@ -1684,7 +1688,17 @@ fn rename_project(main: &mut MainState, pi: usize, new_name: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(e) = std::fs::rename(&dir, &new_dir) {
-        main.status_msg = Some(format!("改名失败（目录重命名）: {e}"));
+        // 回滚 1/2 步的字段改名：旧目录里留着一堆"写着新名"的 yaml 会与目录
+        // 脱钩（树按字段显示新名、文件在旧路径），reload 后既难发现也难修复。
+        // 与 relocate_project_dir 的同类失败回滚语义对齐
+        project.name = old_name.clone();
+        let _ = crate::storage::files::save_yaml(&dir.join("project.yaml"), &project);
+        for (path, job) in &job_files {
+            let mut job = job.clone();
+            job.project = old_name.clone();
+            let _ = crate::storage::files::save_yaml(path, &job);
+        }
+        main.status_msg = Some(format!("改名失败（目录重命名）: {e}——yaml 已回滚为旧名"));
         return;
     }
     // 4. 凭据迁移：密码键 = {项目}/{目标}，项目改名后按新键取不到旧密码。

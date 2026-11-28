@@ -79,32 +79,33 @@ fn main_screen_ui(ui: &mut egui::Ui, main: &mut MainState) {
 
 /// 演示流程：3 个步骤（构建 / 上传 / 重启），可选分组
 fn demo_job(name: &str, group: Option<&str>) -> Job {
-    let mut j = Job::default();
-    j.name = name.to_string();
-    j.project = "demo-project".to_string();
-    j.target = Some("prod".to_string());
-    j.environment = Some("prod".to_string());
-    j.group = group.map(|g| g.to_string());
-    j.steps = vec![
-        Step {
-            name: Some("本地构建".to_string()),
-            tool: "maven".to_string(),
-            command: "mvn -B clean package -DskipTests".to_string(),
-            creates: Some("target/*.jar".to_string()),
-            ..Default::default()
-        },
-        Step {
-            name: Some("上传发布包".to_string()),
-            command: "target/app.jar -> release/app.jar".to_string(),
-            ..Default::default()
-        },
-        Step {
-            name: Some("重启服务".to_string()),
-            command: "systemctl restart app".to_string(),
-            ..Default::default()
-        },
-    ];
-    j
+    Job {
+        name: name.to_string(),
+        project: "demo-project".to_string(),
+        target: Some("prod".to_string()),
+        environment: Some("prod".to_string()),
+        group: group.map(|g| g.to_string()),
+        steps: vec![
+            Step {
+                name: Some("本地构建".to_string()),
+                tool: "maven".to_string(),
+                command: "mvn -B clean package -DskipTests".to_string(),
+                creates: Some("target/*.jar".to_string()),
+                ..Default::default()
+            },
+            Step {
+                name: Some("上传发布包".to_string()),
+                command: "target/app.jar -> release/app.jar".to_string(),
+                ..Default::default()
+            },
+            Step {
+                name: Some("重启服务".to_string()),
+                command: "systemctl restart app".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
 }
 
 /// 带两个流程（一个属于「发布」分组）+ 已选中状态的主屏数据
@@ -268,6 +269,7 @@ fn test_main_state() -> MainState {
         schedule_dirty: false,
         // 预填空历史：设置页「运行历史」tab 见 Some 就直接渲染，不会去开真实 sqlite
         history_rows: Some(vec![]),
+        history_clear_armed: false,
         schedule_last_runs: Some(vec![]),
         run_step_durations: Vec::new(),
         run_step_retries: Vec::new(),
@@ -280,8 +282,10 @@ fn test_main_state() -> MainState {
     };
 
     // 模拟项目：长项目名（测标题截断）+ 四种目标形态
-    let mut project = crate::models::Project::default();
-    project.name = "电商中台交付项目-spring-cloud-微服务发布系统".to_string();
+    let mut project = crate::models::Project {
+        name: "电商中台交付项目-spring-cloud-微服务发布系统".to_string(),
+        ..Default::default()
+    };
     let mut targets = BTreeMap::new();
     targets.insert(
         "local".to_string(),
@@ -364,6 +368,10 @@ fn test_main_state() -> MainState {
 fn open_with_selected(mut main: MainState, name: &str) -> MainState {
     main.selected_project = Some(0);
     main.target_editor.open = true;
+    // 绑定项目名：show() 首帧的绑定检查（bound_project != 选中项目 → 清空选择
+    // 重走默认选中）会把下面预置的 selected 清掉——不设置的话回落选中 local，
+    // SSH/k8s 表单永远拍不到，local 面板的实时可用内存还会让快照随机失败
+    main.target_editor.bound_project = Some(main.projects[0].project.name.clone());
     main.target_editor.selected = Some(name.to_string());
     main.target_editor.name_buf = name.to_string();
     let t = main.projects[0].project.targets.get(name).cloned();
@@ -560,11 +568,7 @@ fn emoji_glyph_gallery() {
                         .default_open(open)
                         .icon(
                             |ui: &mut egui::Ui, _openness: f32, response: &egui::Response| {
-                                let text = if response.rect.width() > 0.0 {
-                                    "▶"
-                                } else {
-                                    "▶"
-                                };
+                                let text = "▶";
                                 ui.painter().text(
                                     response.rect.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -627,7 +631,7 @@ fn project_tree_group_collapsed() {
     harness.snapshot("project_tree_group_collapsed");
 }
 
-/// 项目树分类层：有 category 的工程归到「🗂 项目」节点下，无分类工程平铺。
+/// 项目树分类层：有 category 的工程归到「📁 项目」节点下，无分类工程平铺。
 /// category 支持 "/" 多级路径（如 项目B/子类），目录多深树就嵌多深
 #[test]
 fn project_tree_category_buckets() {
@@ -635,25 +639,31 @@ fn project_tree_category_buckets() {
     let mut main = test_main_state_with_jobs();
     // 长名工程归入「项目A」+ 同分类第二工程 + 平铺工程 + 二级嵌套分类
     main.projects[0].project.category = Some("项目A".to_string());
-    let mut web = crate::models::Project::default();
-    web.name = "web工程".to_string();
-    web.category = Some("项目A".to_string());
+    let web = crate::models::Project {
+        name: "web工程".to_string(),
+        category: Some("项目A".to_string()),
+        ..Default::default()
+    };
     main.projects.push(crate::storage::files::ProjectEntry {
         dir: main.projects_root.join("项目A").join("web工程"),
         project: web,
         jobs: vec![],
     });
-    let mut b = crate::models::Project::default();
-    b.name = "项目B".to_string();
+    let b = crate::models::Project {
+        name: "项目B".to_string(),
+        ..Default::default()
+    };
     main.projects.push(crate::storage::files::ProjectEntry {
         dir: main.projects_root.join("项目B"),
         project: b,
         jobs: vec![],
     });
     // 多级：项目B/子类（嵌套在平铺分类 项目B 下）
-    let mut sub = crate::models::Project::default();
-    sub.name = "嵌套工程".to_string();
-    sub.category = Some("项目B/子类".to_string());
+    let sub = crate::models::Project {
+        name: "嵌套工程".to_string(),
+        category: Some("项目B/子类".to_string()),
+        ..Default::default()
+    };
     main.projects.push(crate::storage::files::ProjectEntry {
         dir: main
             .projects_root

@@ -133,16 +133,15 @@ pub async fn run_group_serial(spec: GroupSpec, sink: &dyn GroupSink) -> GroupOut
                     .to_string()
             }),
         };
-        let _ = sink
-            .on_event(LogEvent::GroupJobBegin {
-                run_id: run_id.clone(),
-                group: spec.group.clone(),
-                project: gj.project.name.clone(),
-                job: gj.job.name.clone(),
-                index: i,
-                total,
-            })
-            .await;
+        let begin_ev = LogEvent::GroupJobBegin {
+            run_id: run_id.clone(),
+            group: spec.group.clone(),
+            project: gj.project.name.clone(),
+            job: gj.job.name.clone(),
+            index: i,
+            total,
+        };
+        let _ = sink.on_event(begin_ev.clone()).await;
 
         // 历史入库 + 日志落盘：与单流程运行同一套路径（GUI 落文件，CLI 不落）
         #[cfg(feature = "sqlite")]
@@ -151,13 +150,24 @@ pub async fn run_group_serial(spec: GroupSpec, sink: &dyn GroupSink) -> GroupOut
         } else {
             None
         };
-        // BufWriter：日志行不再逐行一次 write 系统调用（同 app.rs 转发任务）
+        // BufWriter：日志行不再逐行一次 write 系统调用（同 app.rs 转发任务）。
+        // 路径必须与上面 meta.log_path 同构（logs/<工程名>/{run_id}.log）：
+        // 历史库记录的路径要能在磁盘上找到这份文件
         let mut file = spec.log_dir.as_ref().and_then(|d| {
-            let _ = std::fs::create_dir_all(d);
-            std::fs::File::create(d.join(format!("{run_id}.log")))
+            let dir = d.join(&gj.project.name);
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::File::create(dir.join(format!("{run_id}.log")))
                 .ok()
                 .map(std::io::BufWriter::new)
         });
+        // 组边界事件也写进成员日志文件（format_event 有对应格式）：
+        // 此前只发 UI/CLI 通道，文件里只有步骤行、缺「组运行 [i/total]」分隔行
+        if let Some(text) = format_event(&begin_ev) {
+            if let Some(f) = file.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{text}");
+            }
+        }
 
         let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel(8192);
         let input = RunInput {
@@ -195,29 +205,23 @@ pub async fn run_group_serial(spec: GroupSpec, sink: &dyn GroupSink) -> GroupOut
             }
             sink.on_event(ev).await;
         }
-        // 该流程事件流收尾：BufWriter 缓冲落盘（每个流程一个日志文件）
-        if let Some(f) = file.as_mut() {
-            use std::io::Write as _;
-            let _ = f.flush();
-        }
         let status = handle.await.unwrap_or(JobStatus::Failed {
             step_index: 0,
             reason: "引擎任务异常".to_string(),
         });
         let duration_ms = job_started.elapsed().as_millis() as u64;
 
-        let _ = sink
-            .on_event(LogEvent::GroupJobEnd {
-                run_id,
-                group: spec.group.clone(),
-                project: gj.project.name.clone(),
-                job: gj.job.name.clone(),
-                index: i,
-                total,
-                status: status.clone(),
-                duration_ms,
-            })
-            .await;
+        let end_ev = LogEvent::GroupJobEnd {
+            run_id,
+            group: spec.group.clone(),
+            project: gj.project.name.clone(),
+            job: gj.job.name.clone(),
+            index: i,
+            total,
+            status: status.clone(),
+            duration_ms,
+        };
+        let _ = sink.on_event(end_ev.clone()).await;
         // 历史收尾：JobEnd 闭合 runs 行后关录制器
         #[cfg(feature = "sqlite")]
         if let Some(rec) = recorder {
@@ -228,6 +232,18 @@ pub async fn run_group_serial(spec: GroupSpec, sink: &dyn GroupSink) -> GroupOut
             })
             .await;
             rec.close().await;
+        }
+        // 组边界结束行同样落文件；随后统一 flush（每流程一次）
+        if let Some(text) = format_event(&end_ev) {
+            if let Some(f) = file.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{text}");
+            }
+        }
+        // 该流程事件流收尾：BufWriter 缓冲落盘（每个流程一个日志文件）
+        if let Some(f) = file.as_mut() {
+            use std::io::Write as _;
+            let _ = f.flush();
         }
 
         results.push((gj.job.name.clone(), status));
@@ -318,8 +334,10 @@ pub fn plan_lines(
                     lines.push(format!("      $ {}", p.command));
                 }
                 for (l, r, exists) in &p.uploads {
+                    // download 映射复用 uploads 字段承载，箭头按步骤类型区分方向
+                    let arrow = if p.is_download { "↓" } else { "↑" };
                     lines.push(format!(
-                        "      ↑ {l} -> {r}{}",
+                        "      {arrow} {l} -> {r}{}",
                         if *exists {
                             ""
                         } else {
@@ -585,6 +603,29 @@ mod tests {
         assert_eq!(projects, vec!["api工程".to_string(), "web工程".to_string()]);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// 组运行日志按工程分目录：文件落点必须与 RunMeta.log_path 同构
+    /// （logs/<工程名>/{run_id}.log）——历史库记录的路径要能在盘上找到文件。
+    /// 此前 meta 写了工程子目录、文件却落在 log_dir 根，历史里的路径 404
+    #[test]
+    fn group_log_file_lands_in_project_subdir() {
+        let dir = temp_dir("logdir");
+        let logs = dir.join("logs");
+        let rt = rt();
+        let sink = VecSink::default();
+        let jobs = vec![group_job_in("p工程", &dir, "构建", "echo done> g1.txt")];
+        let mut sp = spec(jobs, 0);
+        sp.log_dir = Some(logs.clone());
+        let outcome = rt.block_on(run_group_serial(sp, &sink));
+        assert!(outcome.ok(), "{:?}", outcome.results);
+
+        // run_id = {group_id}-{序号}；group_id = "p-grp-test"
+        let log = logs.join("p工程").join("p-grp-test-01.log");
+        assert!(log.is_file(), "日志应落在工程子目录: {}", log.display());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("组运行"), "日志应有组边界事件: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

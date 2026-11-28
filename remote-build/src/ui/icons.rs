@@ -88,9 +88,12 @@ mod tests {
                         if s.starts_with("//") {
                             continue;
                         }
-                        // 行内尾注释裁掉（避免注释里的反面教材被误报）
+                        // 行内尾注释裁掉（避免注释里的反面教材被误报）。
+                        // 按 // 前引号数的奇偶判断是否在字符串字面量内——
+                        // "https://…" 这类 URL 里的 // 若被当注释截断，
+                        // 该行 URL 之后的真实 UI 字符就不会被扫描（漏报）
                         if let Some(pos) = s.find("//") {
-                            if s[..pos].contains('"') {
+                            if s[..pos].matches('"').count() % 2 == 0 {
                                 s = &s[..pos];
                             }
                         }

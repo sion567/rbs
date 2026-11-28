@@ -482,24 +482,13 @@ impl Default for SshTargetFields {
 }
 
 /// TargetType::Kubernetes 的字段载体
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct KubernetesTargetFields {
     kubeconfig: String,
     context: Option<String>,
     namespace: Option<String>,
     registry: Option<String>,
-}
-
-impl Default for KubernetesTargetFields {
-    fn default() -> Self {
-        Self {
-            kubeconfig: String::new(),
-            context: None,
-            namespace: None,
-            registry: None,
-        }
-    }
 }
 
 impl serde::Serialize for TargetType {
@@ -999,12 +988,16 @@ pub enum StepResult {
 // ---------------------------------------------------------------------------
 
 /// 项目校验问题（仅 UI 提示用，不序列化到 YAML）
-/// field 标识出问题的配置项；P0 规则只覆盖 local_path，扩展规则后 UI 按字段定位
-#[allow(dead_code)]
+/// field 标识出问题的配置项；规则现覆盖 local_path 与 category（归类一致性）
 #[derive(Debug, Clone)]
 pub enum ValidationIssue {
     /// 阻断性问题：目录缺失、配置不完整，Run 前必须解决
-    Error { field: String, message: String },
+    Error {
+        /// 预留：扩展规则后按字段定位（当前 UI 只展示 message）
+        #[allow(dead_code)]
+        field: String,
+        message: String,
+    },
     /// 非阻断提醒：如目录存在但不是 git 仓库
     Warning { field: String, message: String },
 }

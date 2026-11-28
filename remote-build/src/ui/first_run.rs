@@ -54,7 +54,12 @@ impl FirstRunPage {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // 探测线程 panic / 异常退出：不清 report_rx 会永远转圈。
+                    // 落错误文案兜底（探测可重启应用重试）
                     self.report_rx = None;
+                    if self.report.is_none() {
+                        self.error = Some("环境探测线程异常终止——请重启应用重试".to_string());
+                    }
                 }
             }
         }
@@ -113,10 +118,10 @@ impl FirstRunPage {
                                         "✅",
                                         Color32::from_rgb(120, 200, 120),
                                         report.putty.version.as_deref().unwrap_or("-"),
-                                        report.putty.source.clone(),
+                                        report.putty.source.as_str(),
                                     )
                                 } else {
-                                    ("❌", Color32::from_rgb(200, 120, 120), "-", "未找到".to_string())
+                                    ("❌", Color32::from_rgb(200, 120, 120), "-", "未找到")
                                 };
                                 ui.colored_label(color, icon);
                                 ui.label("putty");

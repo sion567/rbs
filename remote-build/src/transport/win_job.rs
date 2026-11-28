@@ -45,12 +45,19 @@ impl ProcTreeGuard {
         unsafe {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
+            // 设置失败 = job 存在但无 KILL_ON_JOB_CLOSE：Drop 关句柄不会杀树、
+            // terminate 也无效——静默降级为"看似有守卫实际没有"。置 handle=0
+            // 让两条终止路径语义一致（spawn 侧的 kill_on_drop 兜底仍在）
+            if SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,
                 &info as *const _ as *mut _,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
+            ) == 0
+            {
+                winapi::um::handleapi::CloseHandle(handle);
+                return Self { handle: 0 };
+            }
         }
         if let Some(proc_handle) = child.raw_handle() {
             // tokio 返回 std::ffi::c_void 指针，转 winapi 的 HANDLE

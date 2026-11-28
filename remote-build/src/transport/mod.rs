@@ -75,6 +75,15 @@ impl LogHandle {
                     if b.len() < CAPTURE_MAX_BYTES {
                         b.push_str(&line_text);
                         b.push('\n');
+                        // 上限是"缓冲总量"而非"单行前检查"：一条超长行仍可能突破——
+                        // 按字符边界截断（outputs 正则对 &str 扫描，不能出现坏字节）
+                        if b.len() > CAPTURE_MAX_BYTES {
+                            let mut cut = CAPTURE_MAX_BYTES;
+                            while !b.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            b.truncate(cut);
+                        }
                     }
                 }
             }
@@ -112,6 +121,56 @@ impl LogHandle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 输出行缓冲：按字节累积、遇 \n 才整体解码（russh exec 与 local 子进程共用）
+// ---------------------------------------------------------------------------
+
+/// 单行缓冲上限：无换行的超长输出流（如误 cat 二进制 / base64）不再无界吃内存，
+/// 超限丢弃行首并打一条提示。正常日志行远达不到此量级
+const MAX_PENDING_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// exec 输出按行切分缓冲：按**字节**累积，遇 \n 才整体解码。
+/// SSH Data 块与 OS 管道都在任意字节边界切分——逐 chunk 解码时，跨块的多字节
+/// UTF-8（中文日志）解码失败会落进 OEM 代码页兜底变成乱码且无法恢复；
+/// 0x0A 不会出现在 UTF-8 多字节序列内部，行边界解码无此问题。
+#[derive(Default)]
+pub(crate) struct LineBuffer {
+    pending: Vec<u8>,
+}
+
+impl LineBuffer {
+    /// 喂入原始字节；完整行（含尾部 \n）解码后交给 sink（行尾 \r\n 已修剪）
+    pub(crate) fn pump(&mut self, chunk: &[u8], mut sink: impl FnMut(String)) {
+        self.pending.extend_from_slice(chunk);
+        if self.pending.len() > MAX_PENDING_LINE_BYTES {
+            let overflow = self.pending.len() - MAX_PENDING_LINE_BYTES;
+            self.pending.drain(..overflow);
+            sink(format!(
+                "[line-buffer] 单行输出超过 {} MB（无换行的超长输出流？），已丢弃行首部分",
+                MAX_PENDING_LINE_BYTES / (1024 * 1024)
+            ));
+        }
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            sink(decode_line(&line));
+        }
+    }
+
+    /// 流结束后冲出未以 \n 结尾的残余行
+    pub(crate) fn flush(&mut self, mut sink: impl FnMut(String)) {
+        if !self.pending.is_empty() {
+            let rest = std::mem::take(&mut self.pending);
+            sink(decode_line(&rest));
+        }
+    }
+}
+
+fn decode_line(bytes: &[u8]) -> String {
+    decode_console_bytes(bytes)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
 /// 进程退出状态（§5.6）。与 std::process::ExitStatus 区分，统一跨本地/远端语义。
 #[derive(Debug, Clone, Copy)]
 pub struct ExitStatus {
@@ -146,6 +205,22 @@ pub trait RemoteTransport: Send + Sync {
         log: &LogHandle,
         cancel: &mut broadcast::Receiver<()>,
     ) -> anyhow::Result<()>;
+
+    /// 批量上传（一个 upload 步骤的多条映射）：默认逐条走 [`Self::upload`]
+    /// （putty 路径行为不变）；russh 覆写为单连接单 SFTP 会话——N 个映射只付
+    /// 1 次握手。此前逐条新建连接，多 jar 场景 N+2 次握手是主要耗时
+    async fn upload_many(
+        &self,
+        target: &Target,
+        items: &[(std::path::PathBuf, String)],
+        log: &LogHandle,
+        cancel: &mut broadcast::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        for (local, remote) in items {
+            self.upload(target, local, remote, log, cancel).await?;
+        }
+        Ok(())
+    }
 
     /// download 步骤的传输通道（远端 -> 本地，单文件；putty=pscp / russh=SFTP）
     async fn download(
@@ -265,7 +340,7 @@ pub fn with_path_prepended(
     if let Some(current) = env.get(&key) {
         paths.extend(std::env::split_paths(current));
     }
-    let joined = std::env::join_paths(&paths).unwrap_or_default();
+    let joined = join_paths_lenient(&paths);
     env.insert(key, joined.to_string_lossy().to_string());
     env
 }
@@ -286,9 +361,23 @@ pub(crate) fn merged_env(env: &BTreeMap<String, String>) -> BTreeMap<String, Str
     if let Ok(sys) = std::env::var("PATH") {
         paths.extend(std::env::split_paths(&sys));
     }
-    let joined = std::env::join_paths(&paths).unwrap_or_default();
+    let joined = join_paths_lenient(&paths);
     out.insert(key, joined.to_string_lossy().to_string());
     out
+}
+
+/// join_paths 的宽容版：某分量含平台分隔符（Windows 文件名合法字符，如 `C:\a;b\bin`）
+/// 会让整个 join 报错——直接 unwrap_or_default 会把 PATH 清成空串，步骤所有命令
+/// 找不到且报错完全指向别处。这里剔除非法分量降级拼接（保住其余 PATH）
+fn join_paths_lenient(paths: &[std::path::PathBuf]) -> std::ffi::OsString {
+    if let Ok(j) = std::env::join_paths(paths) {
+        return j;
+    }
+    let ok: Vec<_> = paths
+        .iter()
+        .filter(|p| std::env::join_paths(std::iter::once(*p)).is_ok())
+        .collect();
+    std::env::join_paths(ok).unwrap_or_default()
 }
 
 /// 子进程输出按行解码：优先按 UTF-8（远端 Linux 的 plink 输出、node 系工具）；

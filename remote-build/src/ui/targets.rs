@@ -714,18 +714,19 @@ fn edit_form(ui: &mut egui::Ui, main: &mut MainState) {
                 ui.label("传输:");
                 let t_idx = main.target_editor.transport_idx;
                 let mut new_t = t_idx;
-                let labels: [String; 2] = if putty_found {
-                    TRANSPORTS.map(|s| s.to_string())
+                // 借用常量，不再每帧 to_string 分配
+                let labels: [&str; 2] = if putty_found {
+                    TRANSPORTS
                 } else {
-                    ["russh（内置，默认）".to_string(), "putty（⚠ 未检测到套件）".to_string()]
+                    ["russh（内置，默认）", "putty（⚠ 未检测到套件）"]
                 };
                 egui::ComboBox::from_id_salt("transport_combo")
-                    .selected_text(&labels[t_idx])
+                    .selected_text(labels[t_idx])
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut new_t, 0, &labels[0]);
+                        ui.selectable_value(&mut new_t, 0, labels[0]);
                         ui.add_enabled_ui(putty_found, |ui| {
-                            ui.selectable_value(&mut new_t, 1, &labels[1]);
+                            ui.selectable_value(&mut new_t, 1, labels[1]);
                         });
                     });
                 if new_t != t_idx {

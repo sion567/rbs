@@ -163,12 +163,12 @@ fn exec_canned(store: &Path, raw_cmd: &str) -> (String, u32) {
         raw_cmd.to_string()
     };
 
-    if cmd.starts_with("sha256sum ") {
+    if let Some(specs) = cmd.strip_prefix("sha256sum ") {
         // `sha256sum 'p1' 'p2' …`：真算哈希；缺失文件输出错误行 + 退出码 1
         //（sha256sum 部分成功语义，parse_sha256sum_batch 依赖此行为）
         let mut out = String::new();
         let mut missing = 0;
-        for spec in cmd["sha256sum ".len()..].split('\'').filter(|s| !s.trim().is_empty()) {
+        for spec in specs.split('\'').filter(|s| !s.trim().is_empty()) {
             let full = resolve_remote(store, spec);
             match std::fs::File::open(&full) {
                 Ok(f) => {
@@ -398,7 +398,7 @@ impl russh_sftp::server::Handler for FsHandler {
 struct CredGuard;
 impl Drop for CredGuard {
     fn drop(&mut self) {
-        let _ = crate::secrets::delete_password(&cred_key());
+        crate::secrets::delete_password(&cred_key());
     }
 }
 
@@ -463,10 +463,11 @@ async fn russh_transport_end_to_end() {
     std::fs::create_dir_all(&store).unwrap();
     let (port, _store) = spawn_server(store.clone());
     let fp = server_fingerprint();
+    let (_ctx, mut cancel) = tokio::sync::broadcast::channel(1);
 
     // -- 1. TOFU：未登记主机键 → 拒连，错误含服务器指纹与指引
     let t = target_for(port, None, false);
-    let err = match connect_and_auth(&t, None).await {
+    let err = match connect_and_auth(&t, None, &mut cancel).await {
         Err(e) => e.to_string(),
         Ok(_) => panic!("未登记主机键应拒连"),
     };
@@ -476,7 +477,7 @@ async fn russh_transport_end_to_end() {
     // -- 2. TOFU：指纹不匹配 → 明确报错（MITM 防御）
     let wrong = format!("SHA256:{}", "A".repeat(43));
     let t = target_for(port, Some(wrong), false);
-    let err = match connect_and_auth(&t, None).await {
+    let err = match connect_and_auth(&t, None, &mut cancel).await {
         Err(e) => e.to_string(),
         Ok(_) => panic!("指纹不匹配应拒连"),
     };
@@ -486,7 +487,7 @@ async fn russh_transport_end_to_end() {
     let _guard = CredGuard;
     crate::secrets::set_password(&cred_key(), "wrong-password").unwrap();
     let t = target_for(port, Some(fp.clone()), true);
-    let err = match connect_and_auth(&t, None).await {
+    let err = match connect_and_auth(&t, None, &mut cancel).await {
         Err(e) => e.to_string(),
         Ok(_) => panic!("错误密码应认证失败"),
     };
@@ -495,13 +496,12 @@ async fn russh_transport_end_to_end() {
     // -- 4. 正确密码（凭据管理器路径）+ exec：输出 / 退出码 / stderr
     crate::secrets::set_password(&cred_key(), PASSWORD).unwrap();
     let t = target_for(port, Some(fp.clone()), true);
-    let mut conn = connect_and_auth(&t, None).await.expect("登记指纹后应放行");
+    let mut conn = connect_and_auth(&t, None, &mut cancel).await.expect("登记指纹后应放行");
     let (tx, mut rx) = mpsc::channel(64);
     let log = crate::transport::LogHandle::new(tx, 0);
-    let (_ctx, mut cancel) = tokio::sync::broadcast::channel(1);
     // log = Some：stdout 逐行走 LogHandle（exec 步骤的捕获缓冲），
     // 返回值不再整流收集 stdout（此前白占内存，见 run_remote_command 文档）
-    let (out, code) =
+    let (out, code, _stderr) =
         run_remote_command(&mut conn.handle, "echo hello-russh", Some(&log), &mut cancel)
             .await
             .expect("exec 成功");
@@ -517,7 +517,7 @@ async fn russh_transport_end_to_end() {
     assert_eq!(stdout_lines, vec!["E2E:echo hello-russh"]);
 
     // log = None（内部命令）：stdout 走返回值（sha256 批量 / probe 的路径）
-    let (out2, code) =
+    let (out2, code, _stderr) =
         run_remote_command(&mut conn.handle, "echo hello-russh", None, &mut cancel)
             .await
             .expect("exec 成功");
@@ -525,7 +525,7 @@ async fn russh_transport_end_to_end() {
     assert_eq!(out2, "E2E:echo hello-russh\n");
 
     // 失败退出码透传（引擎据判定步骤失败）
-    let (_o, code) = run_remote_command(&mut conn.handle, "test -e '/no/such/file'", None, &mut cancel)
+    let (_o, code, _stderr) = run_remote_command(&mut conn.handle, "test -e '/no/such/file'", None, &mut cancel)
         .await
         .expect("exec 成功");
     assert_eq!(code, 1);
@@ -585,8 +585,8 @@ async fn russh_transport_end_to_end() {
         }
         tk
     };
-    let mut conn = connect_and_auth(&t_key, None).await.expect("key 认证应放行");
-    let (_o, code) = run_remote_command(&mut conn.handle, "echo by-key", None, &mut cancel)
+    let mut conn = connect_and_auth(&t_key, None, &mut cancel).await.expect("key 认证应放行");
+    let (_o, code, _stderr) = run_remote_command(&mut conn.handle, "echo by-key", None, &mut cancel)
         .await
         .expect("key 认证后 exec 成功");
     assert_eq!(code, 0);
@@ -596,7 +596,7 @@ async fn russh_transport_end_to_end() {
     if let TargetType::Ssh { auth, .. } = &mut t_ppk.target_type {
         *auth = AuthMethod::Key { path: "C:/keys/id.ppk".to_string() };
     }
-    let err = match connect_and_auth(&t_ppk, None).await {
+    let err = match connect_and_auth(&t_ppk, None, &mut cancel).await {
         Err(e) => e.to_string(),
         Ok(_) => panic!("PPK 私钥应被拒绝并给转换指引"),
     };

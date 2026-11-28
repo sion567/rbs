@@ -229,7 +229,18 @@ pub fn job_label_public(status: &JobStatus) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
-        JobStatus::Failed { step_index, reason } => format!("失败（Step {}：{reason}）", step_index + 1),
+        // PRECONDITION_STEP / HANDLER_STEP 哨兵（usize::MAX-1 / MAX）不做 +1：
+        // 哨兵不对应真实步骤，加法在 debug 构建（溢出检查开）直接 panic、
+        // release 回绕显示 "Step 0"；reason 自含语义（前置检查原因 / handler 名）
+        JobStatus::Failed { step_index, reason }
+            if *step_index == JobStatus::PRECONDITION_STEP
+                || *step_index == JobStatus::HANDLER_STEP =>
+        {
+            format!("失败（{reason}）")
+        }
+        JobStatus::Failed { step_index, reason } => {
+            format!("失败（Step {}：{reason}）", step_index + 1)
+        }
         JobStatus::Cancelled => "已取消".to_string(),
         JobStatus::Timeout => "超时".to_string(),
         JobStatus::Running => "运行中".to_string(),

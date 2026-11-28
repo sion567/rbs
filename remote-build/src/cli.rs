@@ -670,8 +670,10 @@ fn preview(args: &[String]) {
                 println!("    🔧 工具 {tname} → {tcmd}（其目录前置 PATH，裸名命令用这个版本）");
             }
             for (l, r, exists) in &p.uploads {
+                // download 映射复用 uploads 字段承载，箭头按步骤类型区分方向
+                let arrow = if p.is_download { "↓" } else { "↑" };
                 println!(
-                    "    ↑ {l} -> {r}{}",
+                    "    {arrow} {l} -> {r}{}",
                     if *exists {
                         ""
                     } else {
