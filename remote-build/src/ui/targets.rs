@@ -5,7 +5,7 @@
 //! Windows Credential Manager（§14），不落 YAML。
 
 use crate::app::MainState;
-use crate::models::{AuthMethod, Target, TargetType, TransportKind};
+use crate::models::{AuthMethod, JumpConfig, Target, TargetType, TransportKind};
 use eframe::egui;
 use egui::Color32;
 
@@ -36,6 +36,12 @@ pub struct TargetEditorState {
     pub password_buf: String,
     /// Credential Manager 里是否已存密码
     pub password_saved: bool,
+    /// 跳板机认证下拉索引（jump 启用时独立于主目标的 auth_idx）
+    pub jump_auth_idx: usize,
+    /// 跳板机新密码输入（写时才读；留空 = 不修改已存密码）
+    pub jump_password_buf: String,
+    /// Credential Manager 里是否已存跳板机密码
+    pub jump_password_saved: bool,
     /// 连接测试（后台线程）。载荷带发起时的目标名：测试在途时切换目标，
     /// 迟到的结果属于旧主机——不带名会渲染到新目标名下，指纹还会误登记
     pub test_rx: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
@@ -77,6 +83,11 @@ fn cred_key_for(main: &MainState, name: &str) -> String {
         .map(|p| p.project.name.clone())
         .unwrap_or_default();
     format!("{pname}/{name}")
+}
+
+/// 跳板机密码的凭据键：目标键 + /jump 后缀（{项目}/{目标}/jump，§14）
+fn jump_cred_key_for(main: &MainState, name: &str) -> String {
+    format!("{}/jump", cred_key_for(main, name))
 }
 
 pub fn show(ctx: &egui::Context, main: &mut MainState) {
@@ -257,14 +268,28 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
                         for name in &names {
                             let sel =
                                 main.target_editor.selected.as_deref() == Some(name.as_str());
+                            // 跳板目标小标记：列表一眼区分「直连」与「经宿主机中转」
+                            let via_jump = scope_map_ref(main)
+                                .and_then(|m| m.get(name))
+                                .map(|t| {
+                                    matches!(&t.target_type, TargetType::Ssh { jump: Some(_), .. })
+                                })
+                                .unwrap_or(false);
                             // 目标名截断 + 悬停看全：超长名字会把列表列撑宽、把右侧表单顶出窗口
-                            let shown = crate::ui::truncate_label(name, 14);
+                            let mut shown = crate::ui::truncate_label(name, 14).to_string();
+                            if via_jump {
+                                shown.push_str(" 🌐");
+                            }
                             // selectable_label 无截断能力（内容超宽会反过来撑大
                             // allocate_ui 的分配），用 Button::selectable + truncate：
                             // 超出列宽自动省略，列宽恒定
                             let resp = ui
-                                .add(egui::Button::selectable(sel, shown.clone()).truncate())
-                                .on_hover_text(name);
+                                .add(egui::Button::selectable(sel, shown).truncate())
+                                .on_hover_text(if via_jump {
+                                    format!("{name}\n🌐 经跳板机连接（宿主机中转）")
+                                } else {
+                                    name.clone()
+                                });
                             if resp.clicked() {
                                 main.target_editor.selected = Some(name.clone());
                                 load_buffers(main, name);
@@ -311,6 +336,7 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
                             user: String::new(),
                         auth: AuthMethod::Password { encrypted: String::new() },
                         host_key: None,
+                        jump: None,
                         },
                         // v0.5 §5.2：新建目标默认 russh 传输（免安装 PuTTY 套件）
                         transport: Some(crate::models::TransportKind::Russh),
@@ -355,6 +381,8 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
                         map.remove(&name);
                     }
                     crate::secrets::delete_password(&cred_key_for(main, &name));
+                    // 跳板机密码键同步清理（键不存在时无害）
+                    crate::secrets::delete_password(&jump_cred_key_for(main, &name));
                     main.target_editor.unsaved = true;
                     if !referencing.is_empty() {
                         main.status_msg = Some(format!(
@@ -444,31 +472,52 @@ fn target_list_and_form(ui: &mut egui::Ui, main: &mut MainState) {
             .selectable(true),
         );
         if !ok && (msg.contains("host key") || main.target_editor.seen_fp.is_some()) {
-            // TOFU：从错误输出提取到指纹 → 给一键回填（拖选复制 43 位串太费劲）
+            // TOFU：从错误输出提取到指纹 → 给一键回填（拖选复制 43 位串太费劲）。
+            // 错误归属分流：跳板机前缀 = 指纹属于跳板机（russh.rs connect_and_auth
+            // 的文案约定，前缀写死在那两处，改文案需同步这里），回填 jump.host_key；
+            // 其余 = 指纹属于目标本身，回填 host_key（VM 经跳板连接时文案不带前缀）
+            let from_jump = msg.starts_with("跳板机");
             let fp = main.target_editor.seen_fp.clone();
             if let Some(fp) = fp {
                 ui.horizontal(|ui| {
                     let name = main.target_editor.selected.clone().unwrap_or_default();
-                    if ui
-                        .button("📌 一键登记指纹")
-                        .on_hover_text(format!("把 {fp} 写入「主机键指纹」字段（TOFU 信任登记）"))
-                        .clicked()
-                    {
+                    let (btn, tip) = if from_jump {
+                        (
+                            "📌 登记跳板机指纹",
+                            format!("把 {fp} 写入跳板机的「主机键指纹」字段（TOFU 信任登记）"),
+                        )
+                    } else {
+                        (
+                            "📌 一键登记指纹",
+                            format!("把 {fp} 写入「主机键指纹」字段（TOFU 信任登记）"),
+                        )
+                    };
+                    if ui.button(btn).on_hover_text(tip).clicked() {
                         // 结果带发起目标名（show 顶部已过滤迟到结果），这里再核
                         // 一次当前选中仍是同一目标，防登记进别的目标的字段
                         if main.target_editor.selected.as_deref() == Some(name.as_str()) {
                             if let Some(t) = scope_map_mut(main).and_then(|m| m.get_mut(&name)) {
-                                if let TargetType::Ssh { host_key, .. } = &mut t.target_type {
-                                    *host_key = Some(fp.clone());
+                                if let TargetType::Ssh { host_key, jump, .. } = &mut t.target_type {
+                                    if from_jump {
+                                        if let Some(j) = jump {
+                                            j.host_key = Some(fp.clone());
+                                        }
+                                    } else {
+                                        *host_key = Some(fp.clone());
+                                    }
                                 }
                             }
                             main.target_editor.seen_fp = None;
                             main.target_editor.unsaved = true;
-                            main.status_msg = Some(
+                            main.status_msg = Some(if from_jump {
+                                "📌 指纹已回填到跳板机的「主机键指纹」——点「💾 保存」落盘，\
+                                 再点「🔌 测试连接」验证"
+                                    .to_string()
+                            } else {
                                 "📌 指纹已回填到「主机键指纹」——点「💾 保存」落盘，\
                                  再点「🔌 测试连接」验证"
-                                    .to_string(),
-                            );
+                                    .to_string()
+                            });
                         }
                     }
                     ui.weak(format!("服务器指纹：{fp}"));
@@ -559,6 +608,9 @@ fn edit_form(ui: &mut egui::Ui, main: &mut MainState) {
                 if new_k == 0 {
                     main.target_editor.auth_idx = 1; // 切到 SSH 默认密码认证
                 }
+                // 跳板缓冲随类型切换重置（apply_kind_to 会把 jump 清成 None）
+                main.target_editor.jump_auth_idx = 1;
+                main.target_editor.jump_password_buf.clear();
                 main.target_editor.unsaved = true;
             }
             ui.end_row();
@@ -786,6 +838,21 @@ fn edit_form(ui: &mut egui::Ui, main: &mut MainState) {
                     }
                 }
                 ui.end_row();
+
+                // 跳板机折叠区（仅 SSH）：目标不可直连时经宿主机中转 SSH。
+                // Grid 内一行两格：首格留空，折叠头与字段体收在第二格。
+                // 参数按不相交字段拆开传（target 借自 main.projects，整拿
+                // &mut MainState 会撞可变借用；status_msg/target_editor 是不同字段）
+                ui.label("");
+                jump_section(
+                    ui,
+                    &mut main.target_editor,
+                    &mut main.status_msg,
+                    target,
+                    &selected,
+                    &cred_key,
+                );
+                ui.end_row();
             }
         });
 
@@ -801,6 +868,13 @@ fn edit_form(ui: &mut egui::Ui, main: &mut MainState) {
         if let Ok(Some(pwd)) = crate::secrets::get_password(&old_key) {
             let _ = crate::secrets::set_password(&new_key, &pwd);
             crate::secrets::delete_password(&old_key);
+        }
+        // 跳板机密码键同步迁移（{旧键}/jump → {新键}/jump）
+        let old_jump_key = format!("{old_key}/jump");
+        let new_jump_key = format!("{new_key}/jump");
+        if let Ok(Some(pwd)) = crate::secrets::get_password(&old_jump_key) {
+            let _ = crate::secrets::set_password(&new_jump_key, &pwd);
+            crate::secrets::delete_password(&old_jump_key);
         }
         // 引用同步：job.target / step.target 指向旧名的一并改掉，
         // 否则流程运行时报「目标未定义」（凭据与引用都迁，语义才完整）
@@ -864,6 +938,221 @@ fn edit_form(ui: &mut egui::Ui, main: &mut MainState) {
     }
 }
 
+/// 跳板机（jump host）折叠区：目标不可直连（如 KVM 宿主机里的 NAT 虚拟机）时，
+/// 经由可达的宿主机中转 SSH（SSH ProxyJump 语义，单级）。仅 russh 传输支持；
+/// jump.host 填「宿主机上可见」的 VM 地址（virbr0 内网 IP），跳板密码存
+/// 凭据管理器，键 = cred_key + /jump（{项目}/{目标}/jump）。
+/// editor/status_msg/target 按不相交字段拆开传（target 借自 main.projects）。
+fn jump_section(
+    ui: &mut egui::Ui,
+    editor: &mut TargetEditorState,
+    status_msg: &mut Option<String>,
+    target: &mut Target,
+    name: &str,
+    cred_key: &str,
+) {
+    // putty 传输不支持跳板（transport 缺省 = 兼容 putty）：开关照常可配，
+    // 行内提示 + 运行时在拼参咽喉一处拒绝（build_ssh_args_with）
+    let via_putty = crate::transport::effective_transport(target) == TransportKind::Putty;
+    let TargetType::Ssh { jump, .. } = &mut target.target_type else {
+        return;
+    };
+    let jump_cred_key = format!("{cred_key}/jump");
+    let header = match jump {
+        Some(j) if !j.host.trim().is_empty() => {
+            format!("🌐 跳板机（经 {}:{}）", j.host, j.port)
+        }
+        Some(_) => "🌐 跳板机（未填主机）".to_string(),
+        None => "🌐 跳板机（未启用）".to_string(),
+    };
+    let mut remove_jump = false;
+    egui::CollapsingHeader::new(header)
+        .icon(crate::ui::chevron_icon)
+        .id_salt(format!("jump_section_{name}"))
+        .default_open(jump.is_some())
+        .show(ui, |ui| {
+            let Some(j) = jump else {
+                // 未启用：一行入口按钮（＋ 添加式——checkbox 勾选后字段若藏在
+                // 收起的折叠头里反而更难发现）
+                if ui
+                    .small_button("🌐 经由跳板机连接…")
+                    .on_hover_text(
+                        "目标不可直连时经宿主机中转 SSH（KVM 宿主机里的 NAT 虚拟机等场景）",
+                    )
+                    .clicked()
+                {
+                    *jump = Some(JumpConfig::default());
+                    editor.unsaved = true;
+                }
+                return;
+            };
+            if via_putty {
+                ui.colored_label(
+                    Color32::from_rgb(230, 180, 80),
+                    "⚠ putty 传输暂不支持跳板：请把「传输」切换为 russh，否则运行/测试直接报错",
+                );
+            }
+            egui::Grid::new("jump_form_grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .max_col_width(ui.available_width().max(360.0))
+                .show(ui, |ui| {
+                    ui.label("跳板主机:");
+                    // 固定宽度（Grid 单元格里 available_width 未约束，会撑爆窗口）
+                    if text_row(ui, &mut j.host, 220.0) {
+                        editor.unsaved = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("跳板端口:");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut j.port)
+                                .clip_text(true)
+                                .range(1..=65535),
+                        )
+                        .changed()
+                    {
+                        editor.unsaved = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("跳板用户名:");
+                    if text_row(ui, &mut j.user, 180.0) {
+                        editor.unsaved = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("跳板认证:");
+                    let a_idx = editor.jump_auth_idx;
+                    let mut new_a = a_idx;
+                    egui::ComboBox::from_id_salt("jump_auth_combo")
+                        .selected_text(AUTHS[a_idx])
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in AUTHS.iter().enumerate() {
+                                ui.selectable_value(&mut new_a, i, *label);
+                            }
+                        });
+                    if new_a != a_idx {
+                        editor.jump_auth_idx = new_a;
+                        j.auth = auth_from_index(new_a);
+                        editor.unsaved = true;
+                    }
+                    ui.end_row();
+
+                    match &mut j.auth {
+                        AuthMethod::Key { path } => {
+                            ui.label("跳板私钥路径:");
+                            if text_row(ui, path, 260.0) {
+                                editor.unsaved = true;
+                            }
+                            ui.end_row();
+                        }
+                        AuthMethod::Password { .. } => {
+                            ui.label("跳板密码:");
+                            ui.horizontal(|ui| {
+                                // 固定宽度（同主目标密码行：Grid 单元格里
+                                // available_width 未约束，会撑爆窗口）
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut editor.jump_password_buf)
+                                        .password(true)
+                                        .desired_width(180.0),
+                                );
+                                if resp.changed() {
+                                    editor.unsaved = true;
+                                }
+                                if ui.small_button("保存密码").clicked()
+                                    && !editor.jump_password_buf.trim().is_empty()
+                                {
+                                    // 与主目标密码同理：粘贴换行变空格必须 trim
+                                    match crate::secrets::set_password(
+                                        &jump_cred_key,
+                                        editor.jump_password_buf.trim(),
+                                    ) {
+                                        Ok(()) => {
+                                            editor.jump_password_saved = true;
+                                            editor.jump_password_buf.clear();
+                                            *status_msg = Some(format!(
+                                                "跳板机密码已存入 Windows Credential Manager（键: {jump_cred_key}）✅"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            *status_msg = Some(format!("保存密码失败: {e}"));
+                                        }
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("");
+                            ui.colored_label(
+                                if editor.jump_password_saved {
+                                    Color32::from_rgb(120, 200, 120)
+                                } else {
+                                    Color32::from_rgb(230, 180, 80)
+                                },
+                                if editor.jump_password_saved {
+                                    "✅ 已存入系统凭据管理器（不会写入配置文件）"
+                                } else {
+                                    "⚠ 尚未保存跳板机密码，输入后点「保存密码」"
+                                },
+                            );
+                            ui.end_row();
+                        }
+                        _ => {
+                            ui.label("");
+                            ui.weak("该方式不需要额外配置（pageant / 免密）");
+                            ui.end_row();
+                        }
+                    }
+
+                    ui.label("跳板主机键指纹:");
+                    {
+                        // 本地缓冲渲染：仅非空才回写，避免空串落盘（同目标指纹行惯例）
+                        let mut buf = j.host_key.clone().unwrap_or_default();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut buf)
+                                .desired_width(360.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(
+                                    "SHA256:...（测试失败输出带「跳板机」前缀时，指纹属于跳板）",
+                                ),
+                        );
+                        if resp.changed() {
+                            let trimmed = buf.trim().to_string();
+                            j.host_key = (!trimmed.is_empty()).then_some(trimmed);
+                            editor.unsaved = true;
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        if ui.small_button("移除跳板机").clicked() {
+                            remove_jump = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.weak(
+                        "jump.host 填宿主机上可见的 VM 地址（如 virbr0 的 192.168.122.x）；\
+                         连接测试会先连跳板再测目标",
+                    );
+                    ui.end_row();
+                });
+        });
+    if remove_jump {
+        // 折叠体借用已结束，这里统一应用移除
+        let TargetType::Ssh { jump, .. } = &mut target.target_type else {
+            return;
+        };
+        *jump = None;
+        editor.jump_password_buf.clear();
+        editor.unsaved = true;
+    }
+}
+
 fn apply_kind_to(target: &mut Target, kind_idx: usize) {
     target.target_type = match kind_idx {
         0 => TargetType::Ssh {
@@ -872,6 +1161,7 @@ fn apply_kind_to(target: &mut Target, kind_idx: usize) {
             user: String::new(),
             auth: AuthMethod::Password { encrypted: String::new() },
             host_key: None,
+            jump: None,
         },
         1 => TargetType::Kubernetes {
             kubeconfig: String::new(),
@@ -1051,12 +1341,17 @@ fn load_buffers(main: &mut MainState, name: &str) {
     let Some(t) = scope_map_ref(main).and_then(|m| m.get(name)).cloned() else {
         main.target_editor.password_saved = false;
         main.target_editor.transport_was_unset = false;
+        main.target_editor.jump_password_saved = false;
+        main.target_editor.jump_auth_idx = 1;
         return;
     };
     match &t.target_type {
-        TargetType::Ssh { auth, .. } => {
+        TargetType::Ssh { auth, jump, .. } => {
             main.target_editor.kind_idx = 0;
             main.target_editor.auth_idx = auth_index(auth);
+            // 跳板认证下拉索引随目标切换（jump 未启用时给密码位，防越界即可）
+            main.target_editor.jump_auth_idx =
+                jump.as_ref().map(|j| auth_index(&j.auth)).unwrap_or(1);
             main.target_editor.transport_was_unset = t.transport.is_none();
             main.target_editor.transport_idx = match t.transport {
                 Some(TransportKind::Russh) => 0,
@@ -1094,6 +1389,11 @@ fn load_buffers(main: &mut MainState, name: &str) {
     main.target_editor.password_buf.clear();
     main.target_editor.password_saved =
         crate::secrets::get_password(&key).map(|p| p.is_some()).unwrap_or(false);
+    // 跳板机缓冲同步（密码键 = 目标键 + /jump）
+    main.target_editor.jump_password_buf.clear();
+    main.target_editor.jump_password_saved = crate::secrets::get_password(&format!("{key}/jump"))
+        .map(|p| p.is_some())
+        .unwrap_or(false);
 }
 
 /// 后台线程做 SSH 连接测试 + 服务器体检（按目标传输分发 russh/putty，8 秒超时）；
@@ -1115,6 +1415,39 @@ fn start_test(main: &mut MainState) {
     if matches!(&t.target_type, TargetType::Ssh { host, .. } if host.trim().is_empty()) {
         main.target_editor.test_result = Some((false, "主机为空，请先填写主机地址".to_string()));
         return;
+    }
+    // 跳板机前置校验：主机必填、putty 不支持跳板、跳板密码必须已存
+    //（表单临时密码仅主目标支持，跳板密码只走凭据管理器）——先报错免白等 8 秒
+    if let TargetType::Ssh { jump: Some(j), .. } = &t.target_type {
+        if j.host.trim().is_empty() {
+            main.target_editor.test_result = Some((
+                false,
+                "跳板机主机为空，请先在「跳板机」区填写跳板主机地址".to_string(),
+            ));
+            return;
+        }
+        if crate::transport::effective_transport(&t) == TransportKind::Putty {
+            main.target_editor.test_result = Some((
+                false,
+                "putty 传输暂不支持跳板：请把该目标的「传输」切换为 russh".to_string(),
+            ));
+            return;
+        }
+        if matches!(j.auth, AuthMethod::Password { .. }) {
+            let jk = jump_cred_key_for(main, &name);
+            let saved = crate::secrets::get_password(&jk)
+                .map(|p| p.is_some())
+                .unwrap_or(false);
+            if !saved {
+                main.target_editor.test_result = Some((
+                    false,
+                    format!(
+                    "跳板机密码尚未保存：请在「跳板机」区输入密码并点「保存密码」（凭据键: {jk}）"
+                ),
+                ));
+                return;
+            }
+        }
     }
     t.cred_key = Some(cred_key_for(main, &name));
 

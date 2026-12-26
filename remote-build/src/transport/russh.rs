@@ -5,6 +5,9 @@
 //! - keepalive 30s + 连接超时 10s（openssh.rs 硬化三件套语义移植）
 //! - 主机键 TOFU：check_server_key 回调算 SHA256 指纹与目标 host_key 比对，
 //!   未设置 = 拒连并给出指引（与 plink -hostkey 同一 UX，不自动信任）
+//! - 跳板机（jump）：先连跳板并在其连接上开 direct-tcpip 通道，目标 SSH 握手
+//!   整个跑在隧道流上（SSH ProxyJump 语义，单级）；跳板/目标各自 TOFU，
+//!   跳板侧错误统一带「跳板机（host:port）：」前缀（UI 据此区分指纹归属）
 //! - 认证：password（凭据走协议内存参数，不进命令行/日志）/ key（OpenSSH 格式）；
 //!   agent 与 PPK 见 authenticate() 内的人话指引
 //! - upload / download 走 SFTP：远端路径按字面处理（putty.rs 的
@@ -83,6 +86,9 @@ impl russh::client::Handler for ClientHandler {
 
 struct Connection {
     handle: Handle<ClientHandler>,
+    /// 跳板机连接（None = 直连）：到 VM 的隧道跑在跳板连接的 direct-tcpip 通道上，
+    /// 跳板连接必须与 VM 连接同生命周期保活，drop 即拆隧道（取消语义 = drop 连接）。
+    _jump_handle: Option<Handle<ClientHandler>>,
 }
 
 /// 客户端连接配置（openssh.rs 硬化三件套语义的移植载体，单测锁死）：
@@ -98,44 +104,156 @@ fn hardened_client_config() -> Arc<russh::client::Config> {
     })
 }
 
-/// 每次操作新建连接（§5.2 连接语义）：TCP + 握手 + 认证 共享 CONNECT_TIMEOUT 上限。
-/// 认证也在超时罩内——服务器接受 TCP 但认证往返挂死时不至于无限等
-async fn connect_and_auth(
+/// 连接阶段统一包装（每跳一份）：CONNECT_TIMEOUT 罩住 TCP+握手+认证，
+/// 认证也在超时罩内——服务器接受 TCP 但认证往返挂死时不至于无限等；
+/// 取消在连接/认证阶段同样生效。`label` 仅用于超时文案（跳板目标可带「经跳板」提示）。
+async fn connect_phase<T>(
+    label: &str,
+    cancel: &mut broadcast::Receiver<()>,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let attempt = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), fut);
+    tokio::select! {
+        res = attempt => res.map_err(|_| {
+            anyhow::anyhow!(
+                "连接/认证超时（{CONNECT_TIMEOUT_SECS}s）——请检查网络 / 防火墙 / 主机地址: {label}"
+            )
+        })?,
+        _ = cancel.recv() => Err(anyhow::Error::new(Cancelled)),
+    }
+}
+
+/// 直连一跳：TCP + 握手 + 认证（connect_phase 罩内）。跳板模式下第 1 跳（连跳板）
+/// 也走这里（jump 字段先展开成影子 Target）；VM 这跳由 connect_and_auth 经
+/// connect_stream 走隧道流。
+async fn connect_and_auth_inner(
     target: &Target,
     transient_password: Option<&str>,
     cancel: &mut broadcast::Receiver<()>,
-) -> anyhow::Result<Connection> {
-    let TargetType::Ssh { host, port, user, auth, host_key } = &target.target_type else {
+) -> anyhow::Result<Handle<ClientHandler>> {
+    let TargetType::Ssh {
+        host,
+        port,
+        user,
+        auth,
+        host_key,
+        ..
+    } = &target.target_type
+    else {
         anyhow::bail!("russh 传输仅支持 SSH 目标，收到目标「{}」", target.name);
     };
     let expected = normalize_expected_host_key(host_key.as_deref(), target)?;
     let seen = Arc::new(Mutex::new(None::<String>));
     let config = hardened_client_config();
-    let handler = ClientHandler { expected: expected.clone(), seen: seen.clone() };
+    let handler = ClientHandler {
+        expected: expected.clone(),
+        seen: seen.clone(),
+    };
+    let label = format!("{host}:{port}");
+    connect_phase(&label, cancel, async {
+        let mut h = russh::client::connect(config, (host.as_str(), *port), handler)
+            .await
+            .map_err(|e| connect_error(&seen, expected.as_deref(), e))?;
+        authenticate(&mut h, target, user, auth, transient_password).await?;
+        Ok::<_, anyhow::Error>(h)
+    })
+    .await
+}
 
-    let attempt = tokio::time::timeout(
-        Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        async {
-            let mut h = russh::client::connect(config, (host.as_str(), *port), handler)
-                .await
-                .map_err(|e| connect_error(&seen, expected.as_deref(), e))?;
-            authenticate(&mut h, target, user, auth, transient_password).await?;
-            Ok::<_, anyhow::Error>(h)
+/// 每次操作新建连接（§5.2 连接语义）：目标可选配置跳板机（jump）——
+/// 第 1 跳连跳板并认证，在其连接上开 direct-tcpip 通道隧道到目标 SSH 端口，
+/// 第 2 跳（VM 的 SSH 握手）整个跑在隧道流上（connect_stream）。
+/// 每跳各自套 CONNECT_TIMEOUT + 取消响应。错误归属约定（UI 指纹一键登记依赖）：
+/// 跳板侧错误统一加「跳板机（host:port）：」前缀；VM 侧文案保持原样不带前缀。
+async fn connect_and_auth(
+    target: &Target,
+    transient_password: Option<&str>,
+    cancel: &mut broadcast::Receiver<()>,
+) -> anyhow::Result<Connection> {
+    let TargetType::Ssh {
+        host,
+        port,
+        user,
+        auth,
+        host_key,
+        jump,
+    } = &target.target_type
+    else {
+        anyhow::bail!("russh 传输仅支持 SSH 目标，收到目标「{}」", target.name);
+    };
+    let Some(jump_cfg) = jump else {
+        let handle = connect_and_auth_inner(target, transient_password, cancel).await?;
+        return Ok(Connection {
+            handle,
+            _jump_handle: None,
+        });
+    };
+
+    // —— 第 1 跳：跳板机 ——
+    // 影子 Target：jump 字段展开成裸 SSH 目标，复用整条 连接+认证+TOFU+凭据 路径；
+    // 密码独立存储，凭据键 = 目标凭据键 + /jump 后缀（{项目}/{目标}/jump）。
+    let jump_label = format!("{}:{}", jump_cfg.host, jump_cfg.port);
+    let jump_target = Target {
+        name: target.name.clone(),
+        target_type: TargetType::Ssh {
+            host: jump_cfg.host.clone(),
+            port: jump_cfg.port,
+            user: jump_cfg.user.clone(),
+            auth: jump_cfg.auth.clone(),
+            host_key: jump_cfg.host_key.clone(),
+            jump: None,
         },
-    );
-    let handle = tokio::select! {
-        res = attempt => {
-            let inner = res.map_err(|_| {
+        transport: None,
+        work_root: None,
+        env: Default::default(),
+        cred_key: target.cred_key.as_ref().map(|k| format!("{k}/jump")),
+    };
+    // 跳板错误统一加前缀（平铺消息，不用 context——probe/UI 只打顶层 Display）；
+    // 取消错误保持类型化，引擎的 Cancelled 判定不被前缀破坏
+    let preface_jump = |e: anyhow::Error| {
+        if super::is_cancelled(&e) {
+            e
+        } else {
+            anyhow::anyhow!("跳板机（{jump_label}）：{e:#}")
+        }
+    };
+    let jump_handle = connect_and_auth_inner(&jump_target, None, cancel)
+        .await
+        .map_err(preface_jump)?;
+
+    // —— 第 2 跳：隧道上的 VM 连接 ——
+    // 整段（direct-tcpip 通道 + 握手 + 认证）罩在一跳的 CONNECT_TIMEOUT 内；
+    // 错误不加跳板前缀：VM 的 TOFU 指纹指引保持原格式，一键登记零改动生效。
+    // 通道目标地址由跳板侧解析——jump.host 填宿主机上可见的 VM 地址（virbr0 内网 IP）。
+    let vm_label = format!("{host}:{port}（经跳板 {jump_label}）");
+    let expected = normalize_expected_host_key(host_key.as_deref(), target)?;
+    let seen = Arc::new(Mutex::new(None::<String>));
+    let config = hardened_client_config();
+    let handler = ClientHandler {
+        expected: expected.clone(),
+        seen: seen.clone(),
+    };
+    let handle = connect_phase(&vm_label, cancel, async {
+        let channel = jump_handle
+            .channel_open_direct_tcpip(host.as_str(), u32::from(*port), "127.0.0.1", 0)
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
-                    "连接/认证超时（{CONNECT_TIMEOUT_SECS}s）——请检查网络 / 防火墙 / 主机地址: {host}:{port}"
+                    "跳板机（{jump_label}）无法建立到 {host}:{port} 的隧道: {e} \
+                     ——请确认 VM 已开机，且 jump.host 填的是跳板上可见的 VM 地址"
                 )
             })?;
-            inner?
-        }
-        // 取消在连接/认证阶段同样生效（此前要等 connect 结束才响应，最长 10s）
-        _ = cancel.recv() => return Err(anyhow::Error::new(Cancelled)),
-    };
-    Ok(Connection { handle })
+        let mut h = russh::client::connect_stream(config, channel.into_stream(), handler)
+            .await
+            .map_err(|e| connect_error(&seen, expected.as_deref(), e))?;
+        authenticate(&mut h, target, user, auth, transient_password).await?;
+        Ok::<_, anyhow::Error>(h)
+    })
+    .await?;
+    Ok(Connection {
+        handle,
+        _jump_handle: Some(jump_handle),
+    })
 }
 
 /// 目标 host_key → 规范化 SHA256 指纹。russh 路径只认 SHA256 形式：
@@ -687,7 +805,9 @@ impl RemoteTransport for RusshTransport {
 // ---------------------------------------------------------------------------
 
 /// 连接测试 + 服务器体检（russh 版）：同 putty::probe_server 的采集与解析
-/// （PROBE_CMD + parse_server_info），错误带 TOFU 指纹指引。命令 8s 超时。
+/// （PROBE_CMD + parse_server_info），错误带 TOFU 指纹指引。
+/// 外层超时 = 命令 8s + 连接每跳 CONNECT_TIMEOUT（直连口径 8s 不变；跳板目标
+/// 两跳各 10s，否则外层 8s 会先于连接超时误报）。
 pub async fn probe_server_russh(
     target: &Target,
     transient_password: Option<&str>,
@@ -704,10 +824,17 @@ pub async fn probe_server_russh(
         drop(tx);
         Ok(parse_server_info(&out))
     };
-    match tokio::time::timeout(Duration::from_secs(8), run).await {
+    let jump_hops = u64::from(matches!(
+        &target.target_type,
+        TargetType::Ssh { jump: Some(_), .. }
+    ));
+    let probe_secs = 8 + 2 * CONNECT_TIMEOUT_SECS * jump_hops;
+    match tokio::time::timeout(Duration::from_secs(probe_secs), run).await {
         Ok(Ok(info)) => Ok((info, started.elapsed().as_millis())),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("连接超时（8s）——请检查网络 / 防火墙 / 主机地址".to_string()),
+        Err(_) => Err(format!(
+            "体检超时（{probe_secs}s）——请检查网络 / 防火墙 / 主机地址"
+        )),
     }
 }
 
@@ -731,6 +858,7 @@ mod tests {
                 user: "builder".into(),
                 auth,
                 host_key: None,
+                jump: None,
             },
             transport: Some(crate::models::TransportKind::Russh),
             work_root: None,

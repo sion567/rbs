@@ -55,7 +55,8 @@ fn print_help() {
         "用法:\n  \
          remote-build                                  启动图形界面\n  \
          remote-build set-password <凭据键> <密码>     写入系统凭据管理器（不落盘；\n  \
-                                                        键 = SSH 目标名或 secret_env 用的 db/prod-mysql）\n  \
+                                                        键 = SSH 目标名或 secret_env 用的 db/prod-mysql；\n  \
+                                                        跳板机密码键 = 目标键加 /jump 后缀）\n  \
          remote-build test-conn <目标名>               SSH 连接测试\n  \
          remote-build run <项目名> <流程名> [--yes]    无头执行一条流程（--yes 跳过确认门）\n  \
          remote-build run-group <项目名> <组名> [--yes] [--from <流程名>]\n  \
@@ -83,6 +84,7 @@ fn set_password(args: &[String]) {
     if args.len() != 2 {
         eprintln!("用法: remote-build set-password <凭据键> <密码>");
         eprintln!("     键 = SSH 目标名，或步骤 secret_env 用的凭据键（如 db/prod-mysql）");
+        eprintln!("     跳板机密码键 = 目标键加 /jump 后缀（如 demo/vm-1/jump）");
         std::process::exit(2);
     }
     match crate::secrets::set_password(&args[0], &args[1]) {

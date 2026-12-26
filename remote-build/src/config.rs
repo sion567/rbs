@@ -462,6 +462,7 @@ pub fn create_example_project() -> Result<()> {
                 user: "deploy".to_string(),
                 auth: AuthMethod::None,
                 host_key: None,
+                jump: None,
             },
             transport: None,
             work_root: Some("/opt/demo".to_string()),

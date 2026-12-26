@@ -463,6 +463,7 @@ mod tests {
                 user: "u".into(),
                 auth: AuthMethod::None,
                 host_key: None,
+                jump: None,
             },
             transport: None,
             ..Default::default()
@@ -487,6 +488,7 @@ mod tests {
                 user: "u".into(),
                 auth: AuthMethod::None,
                 host_key: None,
+                jump: None,
             },
             transport: Some(TransportKind::Russh),
             ..Default::default()

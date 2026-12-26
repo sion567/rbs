@@ -314,6 +314,7 @@ mod tests {
                     user: "root".to_string(),
                 auth: crate::models::AuthMethod::None,
                 host_key: None,
+                jump: None,
             },
             transport: None,
             work_root: Some("/opt/builds".to_string()),

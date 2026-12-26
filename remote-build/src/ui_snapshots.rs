@@ -30,7 +30,7 @@
 //! 快照产物只进 git 基线 PNG；*.diff.png / *.new.png 已加 .gitignore。
 
 use crate::app::{load_cjk_font, MainState};
-use crate::models::{AuthMethod, Job, Step, Target, TargetType, TransportKind};
+use crate::models::{AuthMethod, Job, JumpConfig, Step, Target, TargetType, TransportKind};
 use crate::storage::files::JobEntry;
 use accesskit::Role;
 use eframe::egui;
@@ -310,6 +310,7 @@ fn test_main_state() -> MainState {
                     encrypted: String::new(),
                 },
                 host_key: None,
+                jump: None,
             },
             transport: Some(TransportKind::Russh),
             work_root: Some("/srv/app".to_string()),
@@ -329,6 +330,7 @@ fn test_main_state() -> MainState {
                     path: "C:/keys/id_ed25519".to_string(),
                 },
                 host_key: Some("SHA256:AbCdEf0123456789AbCdEf0123456789AbCdEf01234".to_string()),
+                jump: None,
             },
             transport: Some(TransportKind::Russh),
             work_root: None,
@@ -414,6 +416,40 @@ fn targets_kubernetes_form_default() {
         main,
         app_ui,
     );
+}
+
+#[test]
+fn targets_jump_form_expanded() {
+    // 跳板机折叠区（v0.5.3）：配置了 jump 的目标展开态——跳板主机/端口/用户名/
+    // 认证/密码行/指纹行的字段布局基线；节点断言确认跳板字段真实渲染
+    //（Grid 折叠体内嵌套布局是"整个乱掉"的高发区，快照 + 查询双保险）
+    let _gpu = gpu_lock_acquire();
+    let mut main = open_with_selected(test_main_state(), "prod");
+    if let Some(t) = main.projects[0].project.targets.get_mut("prod") {
+        if let TargetType::Ssh { jump, .. } = &mut t.target_type {
+            *jump = Some(JumpConfig {
+                host: "10.0.0.5".to_string(),
+                port: 22,
+                user: "ops".to_string(),
+                auth: AuthMethod::Password {
+                    encrypted: String::new(),
+                },
+                host_key: None,
+            });
+        }
+    }
+    main.target_editor.jump_auth_idx = 1;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_accessibility_check(false)
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_pixels_per_point(1.0)
+        .with_max_steps(200)
+        .build_ui_state(app_ui, main);
+    let _ = harness.try_run();
+    harness.get(By::new().role(Role::TextInput).value("10.0.0.5"));
+    harness.get(By::new().role(Role::TextInput).value("ops"));
+    harness.get(By::new().role(Role::Button).label_contains("移除跳板机"));
+    harness.snapshot("targets_jump_form_expanded");
 }
 
 #[test]

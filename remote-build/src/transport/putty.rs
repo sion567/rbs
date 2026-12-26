@@ -161,10 +161,27 @@ impl PuttyTransport {
         target: &Target,
         transient_password: Option<&str>,
     ) -> anyhow::Result<(String, Vec<String>)> {
+        // 跳板机仅 russh 传输支持（direct-tcpip 隧道）：plink 的代理类命令行行为
+        // 需实测验证，二期再补；所有 putty 路径（exec/upload/download/sha256/probe）
+        // 都从本函数取参，在此一处拒绝即可全覆盖。
+        if matches!(&target.target_type, TargetType::Ssh { jump: Some(_), .. }) {
+            anyhow::bail!(
+                "目标「{}」配置了跳板机：putty 传输暂不支持跳板，\
+                 请将该目标的 transport 切换为 russh",
+                target.name
+            );
+        }
         let mut args = vec!["-batch".to_string()];
 
         match &target.target_type {
-            TargetType::Ssh { host, port, user, auth, host_key } => {
+            TargetType::Ssh {
+                host,
+                port,
+                user,
+                auth,
+                host_key,
+                ..
+            } => {
                 args.push("-P".to_string());
                 args.push(port.to_string());
 
@@ -837,6 +854,7 @@ mod tests {
                 user: "builder".to_string(),
                 auth,
                 host_key: None,
+                jump: None,
             },
             transport: None,
             work_root: None,
@@ -867,6 +885,38 @@ mod tests {
     fn build_ssh_args_rejects_non_ssh() {
         let target = Target { name: "l".into(), target_type: TargetType::Local, ..Default::default() };
         assert!(PuttyTransport::build_ssh_args(&target).is_err());
+    }
+
+    #[test]
+    fn build_ssh_args_rejects_jump_target() {
+        // 跳板机仅 russh 传输支持：putty 目标配 jump 在拼参咽喉一处拒绝
+        let mut target = ssh_target(AuthMethod::None);
+        target.name = "vm-1".into();
+        target.target_type = match target.target_type {
+            TargetType::Ssh {
+                host,
+                port,
+                user,
+                auth,
+                host_key,
+                ..
+            } => TargetType::Ssh {
+                host,
+                port,
+                user,
+                auth,
+                host_key,
+                jump: Some(crate::models::JumpConfig {
+                    host: "10.0.0.5".into(),
+                    ..Default::default()
+                }),
+            },
+            other => other,
+        };
+        let err = PuttyTransport::build_ssh_args(&target).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("跳板机"), "got: {msg}");
+        assert!(msg.contains("russh"), "应引导切换 russh，got: {msg}");
     }
 
     #[test]

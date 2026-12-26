@@ -422,6 +422,7 @@ mod tests {
                     user: "u".to_string(),
                     auth: crate::models::AuthMethod::None,
                     host_key: None,
+                    jump: None,
                 },
                 work_root: Some("/srv".to_string()),
                 ..Default::default()

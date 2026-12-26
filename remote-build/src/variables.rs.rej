@@ -1,0 +1,48 @@
+--- remote-build/src/variables.rs
++++ remote-build/src/variables.rs
+@@ -312,35 +306,23 @@ mod tests {
+                     host: "10.0.0.1".to_string(),
+                     port: 2222,
+                     user: "root".to_string(),
+-                    auth: crate::models::AuthMethod::None,
+-                    host_key: None,
+-                },
+-                transport: None,
+-                work_root: Some("/opt/builds".to_string()),
+-                env: BTreeMap::new(),
+-                cred_key: None,
++                auth: crate::models::AuthMethod::None,
++                host_key: None,
+             },
++            transport: None,
++            work_root: Some("/opt/builds".to_string()),
++            env: BTreeMap::new(),
++            cred_key: None,
++        },
+         );
+-        VarContext {
+-            variables,
+-            env,
+-            targets,
+-            run_id: None,
+-            now: BuiltinNow::generate(),
+-        }
++        VarContext { variables, env, targets, run_id: None, now: BuiltinNow::generate() }
+     }
+ 
+     #[test]
+     fn builtin_now_formats() {
+         let c = ctx();
+-        assert_eq!(
+-            resolve("${{ now }}", &c).len(),
+-            14,
+-            "now 应为 yyyyMMddHHmmss"
+-        );
+-        assert!(resolve("${{ now }}", &c)
+-            .chars()
+-            .all(|ch| ch.is_ascii_digit()));
++        assert_eq!(resolve("${{ now }}", &c).len(), 14, "now 应为 yyyyMMddHHmmss");
++        assert!(resolve("${{ now }}", &c).chars().all(|ch| ch.is_ascii_digit()));
+         assert_eq!(resolve("${{ now.date }}", &c).len(), 8);
+         assert_eq!(resolve("${{ now.time }}", &c).len(), 6);
+         let iso = resolve("${{ now.iso }}", &c);

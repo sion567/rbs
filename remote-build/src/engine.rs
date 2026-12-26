@@ -2071,6 +2071,7 @@ mod tests {
                     user: "u".to_string(),
                     auth: crate::models::AuthMethod::None,
                     host_key: None,
+                    jump: None,
                 },
                 ..Default::default()
             },

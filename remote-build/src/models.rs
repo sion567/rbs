@@ -446,6 +446,10 @@ pub enum TargetType {
         /// 主机键指纹（SHA256:...），设置后经 plink -hostkey 固定，免去首次交互确认。
         /// 首次连接测试失败时输出会带上服务器指纹，复制填入即可（TOFU）。
         host_key: Option<String>,
+        /// 跳板机（SSH ProxyJump 语义）：目标不可直连时，先连跳板并在其连接上开
+        /// direct-tcpip 通道隧道到目标 SSH 端口。None = 直连（旧行为，缺省兼容）。
+        /// 仅 russh 传输支持；putty 目标配跳板在传输层直接报错引导切换。
+        jump: Option<JumpConfig>,
     },
     Kubernetes {
         kubeconfig: String,
@@ -467,6 +471,7 @@ struct SshTargetFields {
     user: String,
     auth: AuthMethod,
     host_key: Option<String>,
+    jump: Option<JumpConfig>,
 }
 
 impl Default for SshTargetFields {
@@ -477,6 +482,7 @@ impl Default for SshTargetFields {
             user: String::new(),
             auth: AuthMethod::default(),
             host_key: None,
+            jump: None,
         }
     }
 }
@@ -501,6 +507,7 @@ impl serde::Serialize for TargetType {
                 user,
                 auth,
                 host_key,
+                jump,
             } => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(
@@ -511,6 +518,7 @@ impl serde::Serialize for TargetType {
                         user: user.clone(),
                         auth: auth.clone(),
                         host_key: host_key.clone(),
+                        jump: jump.clone(),
                     },
                 )?;
                 map.end()
@@ -567,6 +575,7 @@ impl<'de> Deserialize<'de> for TargetType {
                             user: f.user,
                             auth: f.auth,
                             host_key: f.host_key,
+                            jump: f.jump,
                         })
                     }
                     "kubernetes" => {
@@ -687,6 +696,33 @@ impl<'de> Deserialize<'de> for AuthMethod {
             _ => Err(serde::de::Error::custom(
                 "auth 必须是字符串（agent / none）或单键映射（key / password）",
             )),
+        }
+    }
+}
+
+/// 跳板机配置（TargetType::Ssh.jump）：目标不可直连（如 KVM 宿主机里的 NAT 虚拟机）时，
+/// 经由可达的宿主机建立 SSH 隧道再连目标（SSH ProxyJump 语义，单级）。
+/// 字段语义与 TargetType::Ssh 同名字段一致；host 是「跳板上可见的目标地址」，
+/// 密码存凭据管理器，键为目标的凭据键加 /jump 后缀（如 {项目}/{目标}/jump）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct JumpConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: AuthMethod,
+    /// 跳板机自己的主机键指纹（TOFU），与目标指纹互相独立
+    pub host_key: Option<String>,
+}
+
+impl Default for JumpConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            auth: AuthMethod::default(),
+            host_key: None,
         }
     }
 }
@@ -1296,6 +1332,83 @@ targets:
         let yaml = yaml_serde::to_string(&ssh.target_type).unwrap();
         assert!(yaml.contains("ssh:"), "应序列化为 ssh 键映射，实际: {yaml}");
         assert!(!yaml.contains('!'), "不应出现 YAML tag，实际: {yaml}");
+    }
+
+    #[test]
+    fn target_jump_config_roundtrip() {
+        // 跳板机（jump）：带 jump / 缺 jump / jump 缺省字段 三种形态
+        let yaml = r#"
+name: demo
+local_path: D:\ws\demo
+targets:
+  vm-1:
+    name: vm-1
+    target_type:
+      ssh:
+        host: 192.168.122.10
+        user: root
+        auth: password
+        jump:
+          host: 10.0.0.5
+          port: 2222
+          user: ops
+          auth:
+            key:
+              path: C:\keys\id_ed25519
+          host_key: SHA256:AbCdEf0
+
+  vm-legacy:
+    name: vm-legacy
+    target_type:
+      ssh:
+        host: 192.168.122.11
+        user: root
+        auth: password
+
+  vm-min-jump:
+    name: vm-min-jump
+    target_type:
+      ssh:
+        host: 192.168.122.12
+        user: root
+        auth: password
+        jump:
+          host: 10.0.0.5
+"#;
+        let p: Project = yaml_serde::from_str(yaml).unwrap();
+
+        // 完整 jump 往返
+        let TargetType::Ssh { jump, .. } = &p.targets["vm-1"].target_type else {
+            panic!("vm-1 应为 ssh 目标");
+        };
+        let jump = jump.as_ref().expect("vm-1 应带 jump 配置");
+        assert_eq!(jump.host, "10.0.0.5");
+        assert_eq!(jump.port, 2222);
+        assert_eq!(jump.user, "ops");
+        assert!(matches!(jump.auth, AuthMethod::Key { .. }));
+        assert_eq!(jump.host_key.as_deref(), Some("SHA256:AbCdEf0"));
+
+        // 旧配置（无 jump 键）= None，兼容不变
+        let TargetType::Ssh { jump, .. } = &p.targets["vm-legacy"].target_type else {
+            panic!("vm-legacy 应为 ssh 目标");
+        };
+        assert!(jump.is_none(), "缺 jump 键应为 None");
+
+        // jump 缺省字段：port 缺省 22，host_key/user 缺省
+        let TargetType::Ssh { jump, .. } = &p.targets["vm-min-jump"].target_type else {
+            panic!("vm-min-jump 应为 ssh 目标");
+        };
+        let jump = jump.as_ref().expect("vm-min-jump 应带 jump 配置");
+        assert_eq!(jump.port, 22, "jump.port 缺省 = 22");
+        assert_eq!(jump.user, "");
+        assert_eq!(jump.host_key, None);
+
+        // 往返序列化：带 jump 的目标保存后再读一致
+        let back: Project = yaml_serde::from_str(&yaml_serde::to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            back.targets["vm-1"].target_type,
+            p.targets["vm-1"].target_type
+        );
     }
 
     #[test]

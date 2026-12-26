@@ -8,11 +8,13 @@
 //! 覆盖：TOFU（未登记拒连带指纹指引 / 指纹不匹配报错 / 登记后放行）、
 //! 密码认证（含错误密码拒绝）、exec 输出与退出码、SFTP 上传 / 下载、
 //! sha256 批量探测（缺失文件部分成功语义）。
+//! 跳板机（jump）：双跳拓扑（跳板 server 开 direct-tcpip 白名单转发 → VM server）、
+//! 跳板/VM 各自 TOFU 与错误归属（跳板侧错误带「跳板机」前缀，VM 侧不带）。
 
 use super::{connect_and_auth, probe_server_russh, run_remote_command, RusshTransport};
-use crate::models::{AuthMethod, Target, TargetType, TransportKind};
+use crate::models::{AuthMethod, JumpConfig, Target, TargetType, TransportKind};
 use crate::transport::RemoteTransport;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +45,9 @@ fn cred_key() -> String {
 
 struct ServerFactory {
     store: PathBuf,
+    /// direct-tcpip 拨号白名单：只允许 (host, port) 精确匹配的转发请求
+    /// （跳板拓扑测试用；空集 = 关闭转发，drop reply 自动拒绝）
+    forwards: HashSet<(String, u32)>,
 }
 
 impl russh::server::Server for ServerFactory {
@@ -52,6 +57,7 @@ impl russh::server::Server for ServerFactory {
         SessHandler {
             store: self.store.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            forwards: self.forwards.clone(),
         }
     }
 }
@@ -59,6 +65,7 @@ impl russh::server::Server for ServerFactory {
 struct SessHandler {
     store: PathBuf,
     channels: Arc<Mutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
+    forwards: HashSet<(String, u32)>,
 }
 
 impl russh::server::Handler for SessHandler {
@@ -147,6 +154,35 @@ impl russh::server::Handler for SessHandler {
         };
         session.channel_success(channel)?;
         russh_sftp::server::run(ch.into_stream(), FsHandler::new(self.store.clone())).await;
+        Ok(())
+    }
+
+    /// direct-tcpip（跳板拓扑）：白名单内才放行，accept 后把隧道字节流与
+    /// 拨号到的 TCP 连接双向泵接。泵在独立任务里跑——钩子返回后会话消息
+    /// 循环还要继续处理 keepalive 等消息，不能被隧道生命周期堵住。
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let allowed = self
+            .forwards
+            .contains(&(host_to_connect.to_string(), port_to_connect));
+        if !allowed {
+            return Ok(()); // drop reply = 自动拒绝
+        }
+        reply.accept().await;
+        let mut stream = channel.into_stream();
+        let mut tcp =
+            tokio::net::TcpStream::connect((host_to_connect, port_to_connect as u16)).await?;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+        });
         Ok(())
     }
 }
@@ -403,7 +439,7 @@ impl Drop for CredGuard {
 }
 
 /// 起服务端（随机端口），返回 (端口, chroot 目录)
-fn spawn_server(store: PathBuf) -> (u16, PathBuf) {
+fn spawn_server(store: PathBuf, forwards: HashSet<(String, u32)>) -> (u16, PathBuf) {
     use russh::server::Server as _;
     let host_key = russh::keys::PrivateKey::from_openssh(HOST_KEY_PEM).expect("测试主机键解析");
     let config = Arc::new(russh::server::Config {
@@ -417,7 +453,10 @@ fn spawn_server(store: PathBuf) -> (u16, PathBuf) {
     // from_std 要求 socket 已是非阻塞模式，否则注册进 tokio IO 驱动后会卡死 runtime
     listener.set_nonblocking(true).expect("nonblocking");
     let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-    let mut factory = ServerFactory { store: store.clone() };
+    let mut factory = ServerFactory {
+        store: store.clone(),
+        forwards,
+    };
     tokio::spawn(async move {
         let _ = factory.run_on_socket(config, &listener).await;
     });
@@ -437,6 +476,7 @@ fn target_for(port: u16, host_key: Option<String>, password: bool) -> Target {
                 AuthMethod::None
             },
             host_key,
+            jump: None,
         },
         transport: Some(TransportKind::Russh),
         work_root: None,
@@ -461,7 +501,7 @@ async fn russh_transport_end_to_end() {
     let store = std::env::temp_dir().join(format!("rbs_russh_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store);
     std::fs::create_dir_all(&store).unwrap();
-    let (port, _store) = spawn_server(store.clone());
+    let (port, _store) = spawn_server(store.clone(), HashSet::new());
     let fp = server_fingerprint();
     let (_ctx, mut cancel) = tokio::sync::broadcast::channel(1);
 
@@ -601,6 +641,115 @@ async fn russh_transport_end_to_end() {
         Ok(_) => panic!("PPK 私钥应被拒绝并给转换指引"),
     };
     assert!(err.contains("puttygen"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// 跳板拓扑目标：VM 与跳板都用同款测试服务端（同指纹/账号）；
+/// 跳板凭据键 = 目标凭据键 + /jump（与 connect_and_auth 的影子 Target 约定一致）
+fn jump_target_for(
+    vm_port: u16,
+    jump_port: u16,
+    vm_host_key: Option<String>,
+    jump_host_key: Option<String>,
+) -> Target {
+    Target {
+        name: "e2e".to_string(),
+        target_type: TargetType::Ssh {
+            host: "127.0.0.1".to_string(),
+            port: vm_port,
+            user: USERNAME.to_string(),
+            auth: AuthMethod::Password {
+                encrypted: String::new(),
+            },
+            host_key: vm_host_key,
+            jump: Some(JumpConfig {
+                host: "127.0.0.1".to_string(),
+                port: jump_port,
+                user: USERNAME.to_string(),
+                auth: AuthMethod::Password {
+                    encrypted: String::new(),
+                },
+                host_key: jump_host_key,
+            }),
+        },
+        transport: Some(TransportKind::Russh),
+        work_root: None,
+        env: BTreeMap::new(),
+        cred_key: Some(cred_key()),
+    }
+}
+
+/// 跳板双跳 e2e：跳板 server 开 direct-tcpip 白名单转发到 VM server。
+/// 顺序断言错误归属约定（UI 指纹一键登记依赖）：跳板侧错误带「跳板机」前缀，
+/// VM 侧错误不带（指纹回填各自落进对应字段）。
+#[tokio::test]
+async fn russh_jump_end_to_end() {
+    let store = std::env::temp_dir().join(format!("rbs_russh_jump_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    std::fs::create_dir_all(&store).unwrap();
+    let (vm_port, _vm_store) = spawn_server(store.clone(), HashSet::new());
+    let fp = server_fingerprint();
+    let (jump_port, _jump_store) = spawn_server(
+        store.clone(),
+        [("127.0.0.1".to_string(), u32::from(vm_port))]
+            .into_iter()
+            .collect(),
+    );
+    let (_ctx, mut cancel) = tokio::sync::broadcast::channel(1);
+
+    // 主目标 + 跳板两个凭据键都要存密码/清理（shadow Target 约定）
+    let jump_key = format!("{}/jump", cred_key());
+    struct JumpCredGuard;
+    impl Drop for JumpCredGuard {
+        fn drop(&mut self) {
+            crate::secrets::delete_password(&cred_key());
+            crate::secrets::delete_password(&format!("{}/jump", cred_key()));
+        }
+    }
+    let _guard = JumpCredGuard;
+
+    // -- 1. 跳板指纹未登记 → 拒连；错误带「跳板机」前缀 + 跳板指纹
+    let t = jump_target_for(vm_port, jump_port, Some(fp.clone()), None);
+    let err = match connect_and_auth(&t, None, &mut cancel).await {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("跳板指纹未登记应拒连"),
+    };
+    assert!(
+        err.starts_with("跳板机"),
+        "跳板侧错误应带前缀（UI 指纹归属依据）: {err}"
+    );
+    assert!(err.contains("尚未登记主机键指纹"), "got: {err}");
+    assert!(err.contains(&fp), "错误应含跳板机指纹 {fp}: {err}");
+
+    // -- 2. 双指纹登记 + 两段密码 → 全链路连接，exec 在 VM 上仿真执行
+    crate::secrets::set_password(&cred_key(), PASSWORD).unwrap();
+    crate::secrets::set_password(&jump_key, PASSWORD).unwrap();
+    let t = jump_target_for(vm_port, jump_port, Some(fp.clone()), Some(fp.clone()));
+    let mut conn = connect_and_auth(&t, None, &mut cancel)
+        .await
+        .expect("经跳板应连上 VM");
+    let (out, code, _stderr) =
+        run_remote_command(&mut conn.handle, "echo via-jump", None, &mut cancel)
+            .await
+            .expect("exec 成功");
+    assert_eq!(code, 0);
+    assert_eq!(out, "E2E:echo via-jump\n");
+
+    // -- 3. 连接测试（probe）走同一隧道：VM 的体检信息可取
+    let (info, _elapsed) = probe_server_russh(&t, None).await.expect("探测成功");
+    assert_eq!(info.hostname, "e2e-fake-host");
+
+    // -- 4. 跳板通、VM 指纹未登记 → VM 侧 TOFU 拒连且错误不带「跳板机」前缀
+    //（指纹归属 VM：UI 一键登记回填目标 host_key，而非跳板的）
+    let t = jump_target_for(vm_port, jump_port, None, Some(fp.clone()));
+    let err = match connect_and_auth(&t, None, &mut cancel).await {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("VM 指纹未登记应拒连"),
+    };
+    assert!(!err.starts_with("跳板机"), "VM 侧错误不应带跳板前缀: {err}");
+    assert!(err.contains("尚未登记主机键指纹"), "got: {err}");
+    assert!(err.contains(&fp), "错误应含 VM 指纹: {err}");
 
     let _ = std::fs::remove_dir_all(&store);
 }
