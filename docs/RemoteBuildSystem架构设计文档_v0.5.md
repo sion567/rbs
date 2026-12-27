@@ -24,6 +24,7 @@
 | v0.5 | 2026-10-27 | **传输层换防**：russh + russh-sftp 从 P3 预留升级为**默认传输**（进程内 SSH），PuTTY 套件转为**按目标可选的兜底**；Target 新增 `transport` 字段（旧目标兼容按 putty）；**移除 OpenSshTransport 计划**（占位封存，硬化参数移植进 russh）；上传/下载改走 SFTP；协议级 keepalive；拍板 §19 待确认问题 4 |
 | v0.5.1 | 2026-11-10 | **项目归类层**：`Project.category` 字段 + 任意深度目录布局 `projects/<a>/<b>/<工程>/`；discover 递归扫描（含 project.yaml 即工程并停止下钻，否则视为容器继续下钻，层级不限；category 缺省回填完整父目录链 "a/b"）；UI 树按归类链嵌套渲染多层「🗂 项目」节点；工程右键移入/移出项目（路径可含 / 建多级）、分类右键重命名（改本段，子级跟随）/解散（成员升一级）；工程名全局唯一（重名告警），CLI/历史/锁/凭据不受影响。**跨工程项目运行**：分类节点右键一键把成员工程流程串成流水线（全部/同名分组过滤），复用组运行串行循环失败即停；GroupJob 带所属工程，引擎逐流程解析各自工程的目标/变量/凭据/锁，日志按工程分目录，历史 trigger=category |
 | v0.5.2 | 2026-11-13 | **内置捆绑目录移除**（§5.3–§5.5 相应作废，仅存历史）：putty 套件查找只剩「自定义目录 → PATH → Program Files」；`verify_putty_integrity` 与 5-exe+VERSION 清单校验随捆绑方案一并删除，自定义安装不做完整性强制。**目标定义收口 project.yaml**（v0.4 起已无全局 targets.yaml，§5 内涉及处已核对）。工具链同类修正：步骤执行默认 russh，未检测到套件时目标管理自动切换并提示 |
+| v0.5.3 | 2026-12-26 | **跳板机（jump host）**：`TargetType::Ssh` 新增可选 `jump` 配置（单级，KVM 宿主机 + NAT 虚拟机场景），russh 传输经 direct-tcpip 通道 + `connect_stream` 隧道流建连（§5.11）；双 TOFU 指纹（跳板/目标各自登记，错误按「跳板机」前缀归属，UI 一键登记分流回填）；跳板密码独立凭据键 `{项目}/{目标}/jump`（改名/删除联动迁移清理）；putty 目标配跳板拼参咽喉一处拒绝引导切 russh；连接测试/执行全链路自动走隧道（上层零改动）；e2e 进程内双 server 拓扑覆盖三场景 |
 
 ### v0.3 相较 v0.2 的实质性变化
 
@@ -523,6 +524,10 @@ pub enum TargetType {
         port: u16,
         user: String,
         auth: AuthMethod,
+        /// 主机键指纹（SHA256:...，TOFU；v0.5 实装字段，早期文档漏记）
+        host_key: Option<String>,
+        /// 跳板机（v0.5.3 新增）：目标不可直连时经宿主机中转 SSH，None = 直连
+        jump: Option<JumpConfig>,
     },
     Kubernetes {
         kubeconfig: String,
@@ -532,6 +537,20 @@ pub enum TargetType {
     },
     /// 本机执行（YAML: local）
     Local,
+}
+
+/// 跳板机配置（SSH ProxyJump 语义，单级）。字段语义与 Ssh 同名字段一致；
+/// jump.host 填「跳板上可见」的目标地址（如 KVM virbr0 内网 IP）。
+/// 仅 russh 传输支持（direct-tcpip 隧道 + 隧道流上握手）；putty 目标配跳板
+/// 在拼参咽喉一处拒绝并引导切换。跳板密码存凭据管理器，键 = 目标键 + /jump。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct JumpConfig {
+    host: String,
+    port: u16,        // 缺省 22
+    user: String,
+    auth: AuthMethod,
+    host_key: Option<String>,   // 跳板机自己的 TOFU 指纹，与目标互相独立
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,10 +564,10 @@ pub enum AuthMethod {
 }
 ```
 
-对应 YAML：
+对应 YAML（目标定义在 project.yaml 内，v0.4 起无全局 targets.yaml）：
 
 ```yaml
-# ~/.remote-build/targets.yaml
+# project.yaml
 targets:
   build-server-01:
     name: build-server-01
@@ -560,8 +579,28 @@ targets:
         auth:
           key:
             path: C:\Users\dev\.ssh\id_ed25519
+        # host_key: SHA256:...   # 可选，TOFU 主机键指纹
     transport: russh        # v0.5 新增；缺省（旧配置）按 putty 兼容执行
     work_root: /opt/builds
+    env: {}
+
+  # v0.5.3 跳板机示例：VM 在 KVM 宿主机的 NAT 内网，仅宿主机 SSH 可达
+  kvm-vm-1:
+    name: kvm-vm-1
+    target_type:
+      ssh:
+        host: 192.168.122.10      # VM 内网地址（宿主机上可见，如 virbr0）
+        port: 22
+        user: root
+        auth: password            # 密码存凭据管理器（键: {项目}/kvm-vm-1）
+        jump:                     # 跳板 = KVM 宿主机；缺省 = 直连（旧配置兼容）
+          host: 10.0.0.5
+          port: 22
+          user: ops
+          auth: password          # 跳板密码存凭据管理器（键: {项目}/kvm-vm-1/jump）
+          # host_key: SHA256:...  # 跳板机自己的 TOFU 指纹（与目标互相独立）
+    transport: russh              # 跳板仅 russh 传输支持；putty 配跳板直接报错
+    work_root: /opt/app
     env: {}
 
   staging-k8s:
@@ -1131,6 +1170,33 @@ exec     sh /opt/app/deploy.sh   # SSH target 的 exec 即 plink 远端执行
    `[verify] sha256 一致 ✓` 让用户确认完成。russh 路径 SFTP 自带逐文件字节进度（可发事件，
    本期不做 UI）；putty 路径真实进度条需额外连接轮询远端大小，P1 备选。
 （如 `sh /opt/app/deploy.sh ${{ env.VERSION }}`）。
+
+### 5.11 跳板机（jump host，v0.5.3 新增）
+
+**场景**：使用者的机器是 KVM 宿主机，里面用 NAT 网络分出多台 VM（virbr0
+192.168.122.x 一类内网地址）。宿主机 SSH 可达，VM 不可直连，但构建/部署
+步骤要在 VM 上执行。解法 = 标准 SSH ProxyJump 语义：
+
+```
+Windows 桌面 ──SSH──▶ 宿主机（跳板）──direct-tcpip 通道──▶ VM:22
+                                                └─ VM 的 SSH 握手整个跑在隧道流上
+```
+
+**实现**（仅 russh 传输，进程内无外部依赖）：
+
+| 决策 | 内容 |
+|------|------|
+| 配置形态 | `TargetType::Ssh` 新增可选 `jump: JumpConfig { host, port(缺省22), user, auth, host_key }`，内联单级跳板（不支持引用其他目标，避免递归）；缺省 = 直连，旧配置完全兼容 |
+| 隧道建立 | 先连跳板并认证（第 1 跳），在其连接上开 `channel_open_direct_tcpip(vm_host, vm_port)` 通道，`Channel::into_stream()` 得到隧道流，`russh::client::connect_stream` 在流上完成 VM 握手 + 认证（第 2 跳）；jump.host 填「跳板上可见」的 VM 地址 |
+| 超时 | 每跳各自套 CONNECT_TIMEOUT 10s（两跳共享一个预算会偏紧）；probe 外层超时 = 8s + 跳数×10s |
+| 连接保活 | `Connection` 同时持有 VM 与跳板两个 handle，drop 即拆链（取消语义 = drop 连接，与既有语义一致）；两条连接都吃 30s keepalive |
+| TOFU 双指纹 | 每跳独立 ClientHandler/seen：`jump.host_key` 校验跳板、`host_key` 校验 VM，互相独立。错误归属约定：**跳板侧错误统一加「跳板机（host:port）：」前缀，VM 侧文案不带前缀**——UI 据此把「📌 一键登记指纹」回填到对应字段 |
+| 凭据 | 跳板密码独立存储，键 = 目标键 + `/jump` 后缀（`{项目}/{目标}/jump`）；目标改名/删除同步迁移/清理；跳板密码不走表单临时密码（连接测试前校验已存并给出键名指引）。CLI：`remote-build set-password 项目/vm-1/jump <密码>` |
+| putty 兜底 | putty 目标配 jump 在 `build_ssh_args_with` 拼参咽喉一处拒绝（exec/upload/download/sha256/probe 全路径覆盖），文案引导切 russh；plink 代理行为实测后二期再补 |
+| 上层零改动 | 所有传输操作汇于 `connect_and_auth`（含连接测试全链路），跳板逻辑内化在连接层，引擎/步骤/CLI/分组运行不感知 |
+| e2e | 进程内双 server 拓扑：跳板 server 的 Handler 实现 direct-tcpip 白名单转发（accept 后独立任务双向泵），VM server 照常；覆盖「跳板 TOFU 拒连带前缀 / 全链路 exec+probe / VM 侧 TOFU 无前缀」三场景 |
+
+**二期留白**：putty 传输的跳板支持、多级跳板链、`${{ targets.x.jump.* }}` 变量暴露。
 
 ---
 
@@ -1703,6 +1769,7 @@ P0 只支持非空检查，P1 做完整表达式引擎。
 | 项 | 措施 |
 |----|------|
 | 密码存储 | Windows Credential Manager（`keyring` crate），不落明文 YAML |
+| 跳板机凭据（v0.5.3） | 键 = `{项目}/{目标}/jump`（目标键 + /jump 后缀），独立于目标本体密码；同规则存 Credential Manager，改名/删除联动迁移清理；跳板密码不走表单临时密码 |
 | 密码传输 | **禁止 `-pw` 明文传**，用 key 或 Pageant |
 | 工具校验和 | `ToolInstall.checksum` 必填，下载后校验 |
 | host key | 首次连接需用户确认，不自动信任 |

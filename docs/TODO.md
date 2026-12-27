@@ -1225,3 +1225,24 @@ secret_files:
   W 说明）+ `cmd_help_lines()` 静态数组数据驱动渲染——后续改内容只动数组
 - 变量语法窗口第九节保留为高频 16 条速览，尾部指引改指向新窗口
 - 快照测试新增 `cmd_help_window` 用例；ui_snapshots 模块注释补覆盖页面
+
+## 2026-12-26 跳板机（jump host，KVM 宿主机 + NAT 虚拟机场景）
+
+> 需求：使用者的机器是 KVM 宿主机，NAT 分出多台 VM（virbr0 内网）；宿主机 SSH 可达，
+> VM 不可直连，但构建/部署步骤要在 VM 上执行。
+
+### ✅ v0.5.3 已落地（详见架构文档 §5.11）
+
+- `TargetType::Ssh.jump`（内联单级）：russh 先连宿主机，direct-tcpip 通道隧道到 VM:22，
+  `connect_stream` 在隧道流上完成 VM 握手——执行/连接测试全链路自动走隧道，上层零改动
+- 双 TOFU：跳板/VM 指纹各自登记；跳板侧错误统一「跳板机（host:port）：」前缀，
+  UI「一键登记指纹」按前缀分流回填对应字段
+- 跳板密码独立凭据键 `{项目}/{目标}/jump`：UI 跳板折叠区可存，改名/删除联动迁移清理
+- putty 目标配 jump 拼参咽喉一处拒绝引导切 russh；每跳各 10s 连接超时，probe 外层放宽
+- e2e：进程内双 server（跳板 direct-tcpip 白名单转发 + VM）覆盖三场景
+
+### ⏳ 二期留白
+
+- putty 传输的跳板支持（plink 0.78+ SSH proxy / `-proxycmd` 行为需实测）
+- 多级跳板链（jump 内嵌 jump）
+- `${{ targets.<名>.jump.* }}` 变量暴露（variables.rs 白名单 + 变量速查文档同步）

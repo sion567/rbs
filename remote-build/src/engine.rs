@@ -1620,6 +1620,14 @@ mod tests {
         }
     }
 
+    /// 「可靠睡 N 秒且退出码 0」的本地命令。ping 当睡眠替代品在部分机器上会因
+    /// IPv4 回环 ICMP 被丢（127.0.0.1 请求 100% 超时）拿到退出码 1——期望 Timeout
+    /// 的测试无所谓（命令先被掐掉），期望成功的测试会被误判 Failed；
+    /// 结尾 `& ver > nul` 强制退出码 0（ping 丢包不影响等待时长，-n N ≈ N 秒）
+    fn sleep_cmd(seconds: u32) -> String {
+        format!("ping -n {seconds} 127.0.0.1 > nul & ver > nul")
+    }
+
     fn collect(status: JobStatus, rx: &mut mpsc::Receiver<LogEvent>) -> Vec<LogEvent> {
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -2564,7 +2572,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = broadcast::channel(4);
         let engine = Engine;
 
-        let mut s = exec_step("ping -n 6 127.0.0.1 > nul");
+        let mut s = exec_step(&sleep_cmd(6));
         s.timeout = Some(30); // 步骤级给足，超时必须来自 job 级
         let mut input = simple_job(vec![s, exec_step("echo NEVER_RAN")]);
         input.job.timeout = Some(1);
@@ -2588,7 +2596,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = broadcast::channel(4);
         let engine = Engine;
 
-        let mut input = simple_job(vec![exec_step("ping -n 6 127.0.0.1 > nul")]);
+        let mut input = simple_job(vec![exec_step(&sleep_cmd(6))]);
         input.default_step_timeout = 1;
         let status = rt.block_on(engine.run_job(input, cancel_rx, tx));
         assert!(matches!(status, JobStatus::Timeout), "got: {status:?}");
@@ -2603,7 +2611,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = broadcast::channel(4);
         let engine = Engine;
 
-        let mut input = simple_job(vec![exec_step("ping -n 3 127.0.0.1 > nul")]);
+        let mut input = simple_job(vec![exec_step(&sleep_cmd(3))]);
         input.default_step_timeout = 0;
         let status = rt.block_on(engine.run_job(input, cancel_rx, tx));
         assert!(status.ok(), "默认超时 0 = 不限时，步骤应成功: {status:?}");
@@ -2621,7 +2629,7 @@ mod tests {
         {
             let (tx, _rx) = mpsc::channel(1024);
             let (_cancel_tx, cancel_rx) = broadcast::channel(4);
-            let mut s = exec_step("ping -n 3 127.0.0.1 > nul");
+            let mut s = exec_step(&sleep_cmd(3));
             s.timeout = Some(0);
             let mut input = simple_job(vec![s]);
             input.default_step_timeout = 1;
@@ -2634,7 +2642,7 @@ mod tests {
         {
             let (tx, _rx) = mpsc::channel(1024);
             let (_cancel_tx, cancel_rx) = broadcast::channel(4);
-            let mut s = exec_step("ping -n 6 127.0.0.1 > nul");
+            let mut s = exec_step(&sleep_cmd(6));
             s.timeout = Some(0); // 步骤不限时，超时必须来自 job 级
             let mut input = simple_job(vec![s]);
             input.job.timeout = Some(1);
@@ -2655,7 +2663,7 @@ mod tests {
         let (cancel_tx, cancel_rx) = broadcast::channel(4);
         let engine = Engine;
 
-        let input = simple_job(vec![exec_step("ping -n 30 127.0.0.1 > nul")]);
+        let input = simple_job(vec![exec_step(&sleep_cmd(30))]);
         let sender = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = cancel_tx.send(());
