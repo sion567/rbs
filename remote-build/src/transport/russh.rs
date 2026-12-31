@@ -96,12 +96,13 @@ struct Connection {
 /// 无 GC 式闲置断连（长任务静默期由 keepalive 维持活性）；
 /// 连接超时 10s ≈ ConnectTimeout 由 connect_and_auth 的 timeout 包裹实现。
 fn hardened_client_config() -> Arc<russh::client::Config> {
-    Arc::new(russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
-        keepalive_max: KEEPALIVE_MAX,
-        inactivity_timeout: None,
-        ..Default::default()
-    })
+    // 0.67 起 Config 标记 #[non_exhaustive]：结构体字面量 + ..default() 被禁止，
+    // 只能先取默认再按字段覆写（默认值已含 inactivity_timeout: None / keepalive_max: 3）
+    let mut cfg = russh::client::Config::default();
+    cfg.keepalive_interval = Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+    cfg.keepalive_max = KEEPALIVE_MAX;
+    cfg.inactivity_timeout = None;
+    Arc::new(cfg)
 }
 
 /// 连接阶段统一包装（每跳一份）：CONNECT_TIMEOUT 罩住 TCP+握手+认证，

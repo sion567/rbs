@@ -442,12 +442,12 @@ impl Drop for CredGuard {
 fn spawn_server(store: PathBuf, forwards: HashSet<(String, u32)>) -> (u16, PathBuf) {
     use russh::server::Server as _;
     let host_key = russh::keys::PrivateKey::from_openssh(HOST_KEY_PEM).expect("测试主机键解析");
-    let config = Arc::new(russh::server::Config {
-        auth_rejection_time: Duration::from_millis(50),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    // 0.67 起 Config 标记 #[non_exhaustive]：取默认后按字段覆写
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = Duration::from_millis(50);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config.keys = vec![host_key];
+    let config = Arc::new(config);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
     // from_std 要求 socket 已是非阻塞模式，否则注册进 tokio IO 驱动后会卡死 runtime

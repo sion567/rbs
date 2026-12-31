@@ -44,10 +44,26 @@ regex = "1"                      # step outputs：从 stdout 按正则捕获运�
 cron = "0.13"                    # 定时触发（schedule 字段）：cron 表达式解析 + 下次触发时刻
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }  # 运行历史（bundled：SQLite 源码编进 exe，免系统安装/DLL）
 # 进程内 SSH 传输（v0.5 默认传输，§5.2）：ring 后端（默认的 aws-lc-rs 需要
-# cmake/nasm，发版机环境不可假设有）；rsa 保留以兼容老服务端 RSA 主机键
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+# cmake/nasm，发版机环境不可假设有）；rsa 保留以兼容老服务端 RSA 主机键。
+# 0.66 起算法改为 feature 门控（此前无条件编译）——下列集合等价 0.65 的实际
+# 协商面（AES-CBC/CTR/GCM + DH/ECDH/ML-KEM + RSA/ECDSA + 加密私钥 + SHA-1；
+# flate2 压缩与 mldsa 签名 0.65 即未启用，维持关闭）
+russh = { version = "0.67", default-features = false, features = [
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 russh-sftp = { version = "3.0", default-features = false }
-ssh-key = "0.7.0-rc.11"          # russh 的主机键指纹计算（HashAlg / PublicKey 类型来源）
+ssh-key = "0.7"                  # russh 的主机键指纹计算（HashAlg / PublicKey 类型来源）
 
 [features]
 default = ["sqlite"]
